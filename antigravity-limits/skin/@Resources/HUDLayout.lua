@@ -245,7 +245,15 @@ local function getActiveSummaryModel(a)
     return nil
 end
 
-local function placeMetric(accId, model, horizon, x, y, isAuthFailed)
+local function authErrLabels(authErr)
+    local e = tostring(authErr or ""):upper()
+    if e == "VALIDATION_REQUIRED" then return "VERIFY", "Verify Account", "Google Account Verification Required" end
+    if e == "SUBSCRIPTION_REQUIRED" then return "NO LIC", "No License", "No Valid License" end
+    if e == "FORBIDDEN" then return "DENIED", "Access Denied", "Access Denied" end
+    return "EXPIRED", "Token Expired", "Token Expired"
+end
+
+local function placeMetric(accId, model, horizon, x, y, isAuthFailed, authErr)
     local p = "MeterAcc" .. accId .. model .. horizon
 
     setX(p .. "Val", x)
@@ -265,7 +273,8 @@ local function placeMetric(accId, model, horizon, x, y, isAuthFailed)
     end
     show(p .. "Val")
 
-    local resetTxt = isAuthFailed and "Token Expired" or (resetLabel(accId, model, horizon) .. " reset")
+    local _, expLabel, _ = authErrLabels(authErr)
+    local resetTxt = isAuthFailed and expLabel or (resetLabel(accId, model, horizon) .. " reset")
     setX(p .. "ResetVal", x)
     setY(p .. "ResetVal", y + 31)
     setOpt(p .. "ResetVal", "Text", resetTxt)
@@ -301,9 +310,10 @@ local function placeCollapsed(a, y)
     setY(d .. "ClickZone", y); show(d .. "ClickZone")
 
     if a.authFailed then
+        local shortErr, _, tipErr = authErrLabels(a.authError)
         setOpt(d .. "StatusDot", "Shape", "Ellipse 0,0,2.5 | Fill Color #ColorAccentRed# | StrokeWidth 0")
-        setOpt(d .. "Name", "ToolTipText", a.name .. " (Token Expired - Open Account Manager to Refresh)")
-        setOpt(d .. "ClickZone", "ToolTipText", a.name .. " (Token Expired - Open Account Manager to Refresh)")
+        setOpt(d .. "Name", "ToolTipText", a.name .. " (" .. tipErr .. " - Open Account Manager)")
+        setOpt(d .. "ClickZone", "ToolTipText", a.name .. " (" .. tipErr .. " - Open Account Manager)")
 
         setY(d .. "Sum5HVal", y + 2)
         setOpt(d .. "Sum5HVal", "Text", "--")
@@ -320,7 +330,7 @@ local function placeCollapsed(a, y)
         setY(d .. "SumWkLabel", y + 17); show(d .. "SumWkLabel")
 
         setY(d .. "SumReset", y + 6)
-        setOpt(d .. "SumReset", "Text", "EXPIRED")
+        setOpt(d .. "SumReset", "Text", shortErr)
         setOpt(d .. "SumReset", "FontColor", "#ColorPctRed#")
         show(d .. "SumReset")
 
@@ -405,9 +415,10 @@ local function placeExpanded(a, y)
     setY(d .. "ClickZone", y); show(d .. "ClickZone")
 
     if a.authFailed then
+        local _, _, tipErr = authErrLabels(a.authError)
         setOpt(d .. "StatusDot", "Shape", "Ellipse 0,0,2.5 | Fill Color #ColorAccentRed# | StrokeWidth 0")
-        setOpt(d .. "Name", "ToolTipText", a.name .. " (Token Expired - Open Account Manager to Refresh)")
-        setOpt(d .. "ClickZone", "ToolTipText", a.name .. " (Token Expired - Open Account Manager to Refresh)")
+        setOpt(d .. "Name", "ToolTipText", a.name .. " (" .. tipErr .. " - Open Account Manager)")
+        setOpt(d .. "ClickZone", "ToolTipText", a.name .. " (" .. tipErr .. " - Open Account Manager)")
     else
         setOpt(d .. "Name", "ToolTipText", a.name)
         setOpt(d .. "ClickZone", "ToolTipText", a.name)
@@ -450,8 +461,8 @@ local function placeExpanded(a, y)
         show(d .. "GColHead5H"); show(d .. "GColHeadWk")
 
         local metricY = inner + 34
-        placeMetric(a.id, "G", "FiveH", G.PAD, metricY, a.authFailed)
-        placeMetric(a.id, "G", "Weekly", G.COL2_X, metricY, a.authFailed)
+        placeMetric(a.id, "G", "FiveH", G.PAD, metricY, a.authFailed, a.authError)
+        placeMetric(a.id, "G", "Weekly", G.COL2_X, metricY, a.authFailed, a.authError)
 
         inner = metricY + 56
     end
@@ -477,8 +488,8 @@ local function placeExpanded(a, y)
             show(d .. "CColHead5H"); show(d .. "CColHeadWk")
 
             local metricY = inner + 34
-            placeMetric(a.id, "C", "FiveH", G.PAD, metricY, a.authFailed)
-            placeMetric(a.id, "C", "Weekly", G.COL2_X, metricY, a.authFailed)
+            placeMetric(a.id, "C", "FiveH", G.PAD, metricY, a.authFailed, a.authError)
+            placeMetric(a.id, "C", "Weekly", G.COL2_X, metricY, a.authFailed, a.authError)
 
             inner = metricY + 56
         else
@@ -515,7 +526,7 @@ local function placeExpanded(a, y)
         show(d .. "AColHeadWk")
 
         local metricY = inner + 34
-        placeMetric(a.id, "A", "Weekly", G.PAD, metricY, a.authFailed)
+        placeMetric(a.id, "A", "Weekly", G.PAD, metricY, a.authFailed, a.authError)
         inner = metricY + 56
     end
 
@@ -554,12 +565,14 @@ local function loadAccountsFromVars()
         local vClaude = tostring(SKIN:GetVariable("Acc" .. vVaultIdx .. "ClaudeOpen", defClaude))
         local vSum = tostring(SKIN:GetVariable("Acc" .. vVaultIdx .. "SummaryModel", "AUTO")):upper()
         local vAuth = tostring(SKIN:GetVariable("Acc" .. i .. "AuthFailed", "0"))
+        local vAuthErr = tostring(SKIN:GetVariable("Acc" .. i .. "AuthError", ""))
 
         table.insert(accs, {
             id = i,
             vaultIdx = vVaultIdx,
             name = SKIN:GetVariable("Acc" .. i .. "Name", defName),
             authFailed = (vAuth == "1" or vAuth == "true"),
+            authError = vAuthErr,
             open = (vOpen == "1" or vOpen == "true"),
             claudeOpen = (vClaude == "1" or vClaude == "true"),
             summaryModel = (vSum == "G" or vSum == "C" or vSum == "A") and vSum or nil,

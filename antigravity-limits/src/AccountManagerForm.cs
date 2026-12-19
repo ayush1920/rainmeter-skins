@@ -1,6 +1,7 @@
 // AccountManagerForm.cs - Dedicated Account Manager UI (Unlimited Accounts, Obsidian & Frost Themes)
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Text;
@@ -44,8 +45,8 @@ public class AccountManagerForm : Form
         BackColor = bgColor;
         ForeColor = fgColor;
         Font = new Font("Segoe UI", 9.5f);
-        ClientSize = new Size(740, 440);
-        MinimumSize = new Size(700, 360);
+        ClientSize = new Size(780, 440);
+        MinimumSize = new Size(740, 360);
 
         Label title = new Label();
         title.Text = "LINKED GOOGLE ACCOUNTS (Check to show on HUD)";
@@ -63,7 +64,7 @@ public class AccountManagerForm : Form
 
         listView = new ListView();
         listView.Location = new Point(16, 48);
-        listView.Size = new Size(708, 300);
+        listView.Size = new Size(748, 300);
         listView.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
         listView.View = View.Details;
         listView.FullRowSelect = true;
@@ -97,17 +98,17 @@ public class AccountManagerForm : Form
 
         int rowY = 360;
         int curX = 16;
-        btnActivate = MakeBtn("Set IDE Active", new Point(curX, rowY), new Size(110, 32), accentBlue, Color.White, true);
+        btnActivate = MakeBtn("Set IDE Active", new Point(curX, rowY), new Size(120, 32), accentBlue, Color.White, true);
         btnActivate.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
         btnActivate.Click += delegate { DoActivate(); };
         Controls.Add(btnActivate);
-        curX += 116;
+        curX += 126;
 
-        btnRefreshToken = MakeBtn("Refresh Token", new Point(curX, rowY), new Size(110, 32), btnBg, fgColor, false);
+        btnRefreshToken = MakeBtn("Refresh Token", new Point(curX, rowY), new Size(126, 32), btnBg, fgColor, false);
         btnRefreshToken.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
         btnRefreshToken.Click += delegate { DoRefreshToken(); };
         Controls.Add(btnRefreshToken);
-        curX += 116;
+        curX += 132;
 
         btnRename = MakeBtn("Rename", new Point(curX, rowY), new Size(80, 32), btnBg, fgColor, false);
         btnRename.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
@@ -115,11 +116,11 @@ public class AccountManagerForm : Form
         Controls.Add(btnRename);
         curX += 86;
 
-        btnUp = MakeBtn("Up", new Point(curX, rowY), new Size(50, 32), btnBg, fgColor, false);
+        btnUp = MakeBtn("Up", new Point(curX, rowY), new Size(48, 32), btnBg, fgColor, false);
         btnUp.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
         btnUp.Click += delegate { DoMove(-1); };
         Controls.Add(btnUp);
-        curX += 56;
+        curX += 54;
 
         btnDown = MakeBtn("Down", new Point(curX, rowY), new Size(58, 32), btnBg, fgColor, false);
         btnDown.Anchor = AnchorStyles.Bottom | AnchorStyles.Left;
@@ -139,7 +140,7 @@ public class AccountManagerForm : Form
 
         statusLabel = new Label();
         statusLabel.Location = new Point(16, 404);
-        statusLabel.Size = new Size(708, 24);
+        statusLabel.Size = new Size(748, 24);
         statusLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
         statusLabel.ForeColor = subColor;
         statusLabel.Text = "Ready. Unlimited accounts supported.";
@@ -185,11 +186,24 @@ public class AccountManagerForm : Form
     private void SetBusy(bool busy, string msg)
     {
         isBusy = busy;
-        statusLabel.Text = msg;
+        if (msg != null)
+        {
+            statusLabel.Text = msg;
+            statusLabel.ForeColor = subColor;
+        }
         btnAdd.Enabled = !busy;
         btnRefresh.Enabled = !busy;
         UpdateButtons();
         Application.DoEvents();
+    }
+
+    private static string FormatAuthError(AccountRecord a)
+    {
+        string err = (a.AuthError ?? "").ToUpperInvariant();
+        if (err == "VALIDATION_REQUIRED") return "[!] VERIFY ACCOUNT";
+        if (err == "SUBSCRIPTION_REQUIRED") return "[!] NO LICENSE";
+        if (err == "FORBIDDEN") return "[!] ACCESS DENIED";
+        return "[!] TOKEN EXPIRED";
     }
 
     private void UpdateButtons()
@@ -205,12 +219,16 @@ public class AccountManagerForm : Form
 
         if (hasSel && accounts[idx].AuthFailed)
         {
+            bool needsVerify = string.Equals(accounts[idx].AuthError, "VALIDATION_REQUIRED", StringComparison.OrdinalIgnoreCase)
+                && !string.IsNullOrEmpty(accounts[idx].AuthErrorUrl);
+            btnRefreshToken.Text = needsVerify ? "Verify Account" : "Refresh Token";
             btnRefreshToken.BackColor = accentRed;
             btnRefreshToken.ForeColor = Color.White;
             btnRefreshToken.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
         }
         else
         {
+            btnRefreshToken.Text = "Refresh Token";
             btnRefreshToken.BackColor = btnBg;
             btnRefreshToken.ForeColor = fgColor;
             btnRefreshToken.Font = new Font("Segoe UI", 9f, FontStyle.Regular);
@@ -234,7 +252,7 @@ public class AccountManagerForm : Form
             string statusTxt;
             if (a.AuthFailed)
             {
-                statusTxt = "[!] TOKEN EXPIRED";
+                statusTxt = FormatAuthError(a);
             }
             else if (!a.IsVisible)
             {
@@ -275,7 +293,7 @@ public class AccountManagerForm : Form
 
         if (failedCount > 0)
         {
-            statusLabel.Text = "Warning: " + failedCount + " account(s) have expired tokens. Select and click 'Refresh Token'.";
+            statusLabel.Text = "Warning: " + failedCount + " account(s) need attention. Select an account to verify or refresh.";
             statusLabel.ForeColor = accentRed;
         }
         else
@@ -301,7 +319,8 @@ public class AccountManagerForm : Form
             {
                 BeginInvoke((MethodInvoker)delegate {
                     ReloadList(selectIdx);
-                    SetBusy(false, "Synced " + accounts.Count + " account(s) to Rainmeter HUD.");
+                    bool anyFailed = accounts.Exists(delegate(AccountRecord a) { return a.AuthFailed; });
+                    SetBusy(false, anyFailed ? null : ("Synced " + accounts.Count + " account(s) to Rainmeter HUD."));
                 });
             }
             catch { }
@@ -314,33 +333,26 @@ public class AccountManagerForm : Form
         if (isBusy || idx < 0 || idx >= accounts.Count) return;
         AccountRecord acc = accounts[idx];
 
-        SetBusy(true, "Refreshing token for " + acc.Email + "...");
+        SetBusy(true, "Refreshing token & quota for " + acc.Email + "...");
         ThreadPool.QueueUserWorkItem(delegate {
-            bool refreshed = false;
+            bool tokenOk = false;
             try
             {
-                refreshed = VaultAndAuth.RefreshIfNeeded(acc, force: true);
-                if (refreshed)
+                tokenOk = VaultAndAuth.RefreshIfNeeded(acc, force: true);
+                if (tokenOk)
                 {
                     QuotaPoller.PollCloudCode(acc);
-                    if (acc.AuthFailed) refreshed = false;
                 }
             }
-            catch { refreshed = false; }
+            catch { tokenOk = false; }
 
             try
             {
                 BeginInvoke((MethodInvoker)delegate {
-                    if (refreshed)
-                    {
-                        acc.AuthFailed = false;
-                        SyncAndRefreshHud(false, idx);
-                        MessageBox.Show(this, "Google OAuth token refreshed successfully for " + acc.Email + "!", "Token Refreshed", MessageBoxButtons.OK, MessageBoxIcon.Information);
-                    }
-                    else
+                    if (!tokenOk)
                     {
                         DialogResult dr = MessageBox.Show(this,
-                            "Google token refresh failed for " + acc.Email + ".\n(The refresh token may have expired, been revoked, or network error occurred).\n\nWould you like to re-authenticate this account in your browser now?",
+                            "Google token refresh failed for " + acc.Email + ".\n(The refresh token may have expired, been revoked, or a network error occurred).\n\nWould you like to re-authenticate this account in your browser now?",
                             "Token Refresh Failed",
                             MessageBoxButtons.YesNo,
                             MessageBoxIcon.Warning);
@@ -352,9 +364,50 @@ public class AccountManagerForm : Form
                         else
                         {
                             acc.AuthFailed = true;
+                            acc.AuthError = "TOKEN_EXPIRED";
+                            acc.AuthErrorUrl = "";
                             SyncAndRefreshHud(false, idx);
-                            SetBusy(false, "Token refresh failed for " + acc.Email + ".");
                         }
+                    }
+                    else if (acc.AuthFailed && string.Equals(acc.AuthError, "VALIDATION_REQUIRED", StringComparison.OrdinalIgnoreCase))
+                    {
+                        string verifyUrl = acc.AuthErrorUrl;
+                        SyncAndRefreshHud(false, idx);
+                        if (!string.IsNullOrEmpty(verifyUrl))
+                        {
+                            DialogResult dr = MessageBox.Show(this,
+                                "The OAuth token for " + acc.Email + " is valid, but Google requires account verification before returning quota.\n\nOpen the Google verification page in your browser now? After verifying, click 'Verify Account' again.",
+                                "Account Verification Required",
+                                MessageBoxButtons.YesNo,
+                                MessageBoxIcon.Warning);
+                            if (dr == DialogResult.Yes)
+                            {
+                                try { Process.Start(new ProcessStartInfo(verifyUrl) { UseShellExecute = true }); } catch { }
+                            }
+                        }
+                        else
+                        {
+                            MessageBox.Show(this,
+                                "The OAuth token for " + acc.Email + " is valid, but Google requires account verification before returning quota.",
+                                "Account Verification Required",
+                                MessageBoxButtons.OK,
+                                MessageBoxIcon.Warning);
+                        }
+                    }
+                    else if (acc.AuthFailed)
+                    {
+                        string err = string.IsNullOrEmpty(acc.AuthError) ? "Unknown error" : acc.AuthError;
+                        SyncAndRefreshHud(false, idx);
+                        MessageBox.Show(this,
+                            "OAuth token refreshed for " + acc.Email + ", but Google rejected the quota request (" + err + ").",
+                            "Quota Request Failed",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
+                    else
+                    {
+                        SyncAndRefreshHud(false, idx);
+                        MessageBox.Show(this, "Token and quota refreshed successfully for " + acc.Email + "!", "Refreshed", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                 });
             }

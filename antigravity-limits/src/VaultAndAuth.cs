@@ -22,6 +22,8 @@ public class AccountRecord
     public bool IsActive { get; set; }
     public bool IsVisible { get; set; }
     public bool AuthFailed { get; set; }
+    public string AuthError { get; set; }
+    public string AuthErrorUrl { get; set; }
     public string AccessToken { get; set; }
     public string RefreshToken { get; set; }
     public string IdToken { get; set; }
@@ -46,6 +48,8 @@ public class AccountRecord
     {
         IsVisible = true;
         AuthFailed = false;
+        AuthError = "";
+        AuthErrorUrl = "";
         AWeekly = 1.0; AWeeklyReset = "--";
         ProjectId = "rising-fact-p41fc";
         HasGemini = true; HasClaude = true;
@@ -301,7 +305,12 @@ public static class VaultAndAuth
         if (!force && (acc.ExpiresAt > DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 120)) return true;
         if (string.IsNullOrEmpty(acc.RefreshToken))
         {
-            if (acc.ExpiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds()) acc.AuthFailed = true;
+            if (acc.ExpiresAt <= DateTimeOffset.UtcNow.ToUnixTimeSeconds())
+            {
+                acc.AuthFailed = true;
+                acc.AuthError = "TOKEN_EXPIRED";
+                acc.AuthErrorUrl = "";
+            }
             return false;
         }
 
@@ -324,12 +333,16 @@ public static class VaultAndAuth
             }
             acc.RawBlob = BuildBlob(acc);
             acc.AuthFailed = false;
+            acc.AuthError = "";
+            acc.AuthErrorUrl = "";
             if (acc.IsActive) ActivateInIde(acc);
             return true;
         }
         else
         {
             acc.AuthFailed = true;
+            acc.AuthError = "TOKEN_EXPIRED";
+            acc.AuthErrorUrl = "";
             return false;
         }
     }
@@ -382,7 +395,7 @@ public static class VaultAndAuth
         return null;
     }
 
-    private static string FetchProjectId(string accessToken)
+    public static string FetchProjectId(string accessToken)
     {
         try
         {

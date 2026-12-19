@@ -76,13 +76,10 @@ public static class QuotaPoller
         return accounts.Find(delegate(AccountRecord a) { return a.IsActive; }) ?? accounts[0];
     }
 
-    public static void PollCloudCode(AccountRecord acc)
+    private static bool PostQuotaSummary(AccountRecord acc, string project, out HttpStatusCode status, out string body)
     {
-        if (string.IsNullOrEmpty(acc.AccessToken))
-        {
-            acc.AuthFailed = true;
-            return;
-        }
+        status = 0;
+        body = "";
         try
         {
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
@@ -91,54 +88,149 @@ public static class QuotaPoller
             r.UserAgent = "antigravity/hub/2.34.0"; // generic/old UAs make the backend omit the "Gemini 4 Argon" group
             r.Headers["Authorization"] = "Bearer " + acc.AccessToken;
             r.Timeout = 8000;
-            byte[] b = Encoding.UTF8.GetBytes("{}");
+            string jsonBody = string.IsNullOrEmpty(project)
+                ? "{}"
+                : VaultAndAuth.Json.Serialize(new Dictionary<string, object> { { "project", project } });
+            byte[] b = Encoding.UTF8.GetBytes(jsonBody);
             using (Stream s = r.GetRequestStream()) s.Write(b, 0, b.Length);
             using (HttpWebResponse resp = (HttpWebResponse)r.GetResponse())
             using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
             {
-                Dictionary<string, object> root = VaultAndAuth.Json.Deserialize<Dictionary<string, object>>(sr.ReadToEnd());
-                if (root != null)
-                {
-                    ApplyLsData(acc, root, null);
-                    acc.AuthFailed = false;
-                }
+                status = resp.StatusCode;
+                body = sr.ReadToEnd();
+                return true;
             }
         }
         catch (WebException wex)
         {
             HttpWebResponse resp = wex.Response as HttpWebResponse;
-            if (resp != null && (resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden))
+            if (resp != null)
             {
-                if (VaultAndAuth.RefreshIfNeeded(acc, true))
+                status = resp.StatusCode;
+                try
                 {
-                    try
-                    {
-                        HttpWebRequest r2 = (HttpWebRequest)WebRequest.Create("https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary");
-                        r2.Method = "POST";
-                        r2.ContentType = "application/json";
-                        r2.UserAgent = "antigravity/hub/2.34.0";
-                        r2.Headers["Authorization"] = "Bearer " + acc.AccessToken;
-                        r2.Timeout = 8000;
-                        byte[] b2 = Encoding.UTF8.GetBytes("{}");
-                        using (Stream s2 = r2.GetRequestStream()) s2.Write(b2, 0, b2.Length);
-                        using (HttpWebResponse resp2 = (HttpWebResponse)r2.GetResponse())
-                        using (StreamReader sr2 = new StreamReader(resp2.GetResponseStream()))
-                        {
-                            Dictionary<string, object> root2 = VaultAndAuth.Json.Deserialize<Dictionary<string, object>>(sr2.ReadToEnd());
-                            if (root2 != null)
-                            {
-                                ApplyLsData(acc, root2, null);
-                                acc.AuthFailed = false;
-                                return;
-                            }
-                        }
-                    }
-                    catch { }
+                    using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                        body = sr.ReadToEnd();
                 }
-                acc.AuthFailed = true;
+                catch { }
+            }
+            return false;
+        }
+        catch { return false; }
+    }
+
+    private static void ParseApiError(string body, out string reason, out string url)
+    {
+        reason = "";
+        url = "";
+        if (string.IsNullOrEmpty(body)) return;
+        try
+        {
+            Dictionary<string, object> d = VaultAndAuth.Json.Deserialize<Dictionary<string, object>>(body);
+            Dictionary<string, object> err = (d != null && d.ContainsKey("error")) ? d["error"] as Dictionary<string, object> : null;
+            ArrayList details = (err != null && err.ContainsKey("details")) ? err["details"] as ArrayList : null;
+            if (details == null) return;
+            foreach (object obj in details)
+            {
+                Dictionary<string, object> det = obj as Dictionary<string, object>;
+                if (det == null) continue;
+                if (string.IsNullOrEmpty(reason) && det.ContainsKey("reason"))
+                    reason = Convert.ToString(det["reason"]);
+                if (det.ContainsKey("metadata"))
+                {
+                    Dictionary<string, object> meta = det["metadata"] as Dictionary<string, object>;
+                    if (meta != null && meta.ContainsKey("validation_url") && string.IsNullOrEmpty(url))
+                        url = Convert.ToString(meta["validation_url"]);
+                }
             }
         }
         catch { }
+    }
+
+    public static void PollCloudCode(AccountRecord acc)
+    {
+        if (string.IsNullOrEmpty(acc.AccessToken))
+        {
+            acc.AuthFailed = true;
+            acc.AuthError = "TOKEN_EXPIRED";
+            acc.AuthErrorUrl = "";
+            return;
+        }
+
+        string proj = string.IsNullOrEmpty(acc.ProjectId) ? "rising-fact-p41fc" : acc.ProjectId;
+        HttpStatusCode status;
+        string body;
+        bool ok = PostQuotaSummary(acc, proj, out status, out body);
+
+        if (!ok && status == HttpStatusCode.Unauthorized)
+        {
+            if (VaultAndAuth.RefreshIfNeeded(acc, true))
+            {
+                ok = PostQuotaSummary(acc, proj, out status, out body);
+            }
+            if (!ok && status == HttpStatusCode.Unauthorized)
+            {
+                acc.AuthFailed = true;
+                acc.AuthError = "TOKEN_EXPIRED";
+                acc.AuthErrorUrl = "";
+                return;
+            }
+        }
+
+        if (ok)
+        {
+            try
+            {
+                Dictionary<string, object> root = VaultAndAuth.Json.Deserialize<Dictionary<string, object>>(body);
+                if (root != null)
+                {
+                    ApplyLsData(acc, root, null);
+                    acc.AuthFailed = false;
+                    acc.AuthError = "";
+                    acc.AuthErrorUrl = "";
+                }
+            }
+            catch { }
+            return;
+        }
+
+        if (status == HttpStatusCode.Forbidden)
+        {
+            string reason, valUrl;
+            ParseApiError(body, out reason, out valUrl);
+
+            if (string.Equals(reason, "SUBSCRIPTION_REQUIRED", StringComparison.OrdinalIgnoreCase))
+            {
+                string liveProj = VaultAndAuth.FetchProjectId(acc.AccessToken);
+                if (!string.IsNullOrEmpty(liveProj) && !string.Equals(liveProj, proj, StringComparison.OrdinalIgnoreCase))
+                {
+                    acc.ProjectId = liveProj;
+                    ok = PostQuotaSummary(acc, liveProj, out status, out body);
+                    if (ok)
+                    {
+                        try
+                        {
+                            Dictionary<string, object> root = VaultAndAuth.Json.Deserialize<Dictionary<string, object>>(body);
+                            if (root != null)
+                            {
+                                ApplyLsData(acc, root, null);
+                                acc.AuthFailed = false;
+                                acc.AuthError = "";
+                                acc.AuthErrorUrl = "";
+                            }
+                        }
+                        catch { }
+                        return;
+                    }
+                    if (status == HttpStatusCode.Forbidden)
+                        ParseApiError(body, out reason, out valUrl);
+                }
+            }
+
+            acc.AuthFailed = true;
+            acc.AuthError = string.IsNullOrEmpty(reason) ? "FORBIDDEN" : reason;
+            acc.AuthErrorUrl = valUrl ?? "";
+        }
     }
 
     private static void ApplyLsData(AccountRecord acc, Dictionary<string, object> sum, Dictionary<string, object> st)
@@ -298,6 +390,7 @@ public static class QuotaPoller
             WritePair(sb, "Acc" + n + "Name", a.Label);
             WritePair(sb, "Acc" + n + "Active", a.IsActive ? "1" : "0");
             WritePair(sb, "Acc" + n + "AuthFailed", a.AuthFailed ? "1" : "0");
+            WritePair(sb, "Acc" + n + "AuthError", a.AuthFailed ? (string.IsNullOrEmpty(a.AuthError) ? "TOKEN_EXPIRED" : a.AuthError) : "");
             WritePair(sb, "Acc" + n + "HasGemini", a.HasGemini ? "1" : "0");
             WritePair(sb, "Acc" + n + "HasClaude", a.HasClaude ? "1" : "0");
             WritePair(sb, "Acc" + n + "GFiveH", a.GFiveH.ToString("0.00", CultureInfo.InvariantCulture));
