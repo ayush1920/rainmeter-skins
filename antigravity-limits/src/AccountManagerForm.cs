@@ -87,10 +87,27 @@ public class AccountManagerForm : Form
             int idx = e.Item.Index;
             if (idx >= 0 && accounts != null && idx < accounts.Count)
             {
-                if (accounts[idx].IsVisible != e.Item.Checked)
+                bool wantVisible = e.Item.Checked;
+                if (accounts[idx].IsVisible != wantVisible)
                 {
-                    accounts[idx].IsVisible = e.Item.Checked;
-                    SyncAndRefreshHud(accounts[idx].IsVisible, idx);
+                    accounts[idx].IsVisible = wantVisible;
+                    string accId = accounts[idx].Id;
+                    string accEmail = accounts[idx].Email;
+                    UpdateAccountAndSync(wantVisible, idx, delegate(AccountRecord target)
+                    {
+                        target.IsVisible = wantVisible;
+                        if (string.Equals(target.SyncMode, "full_sync", StringComparison.OrdinalIgnoreCase) ||
+                            string.Equals(target.SyncMode, "quota_only", StringComparison.OrdinalIgnoreCase))
+                        {
+                            target.UpdatedAt = DateTime.UtcNow.ToString("o");
+                            string st = target.SyncState ?? "";
+                            if (!string.Equals(st, "purge_pending", StringComparison.OrdinalIgnoreCase) &&
+                                !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase))
+                            {
+                                target.SyncState = "dirty_local";
+                            }
+                        }
+                    }, accId, accEmail);
                 }
             }
         };
@@ -194,7 +211,6 @@ public class AccountManagerForm : Form
         btnAdd.Enabled = !busy;
         btnRefresh.Enabled = !busy;
         UpdateButtons();
-        Application.DoEvents();
     }
 
     private static string FormatAuthError(AccountRecord a)
@@ -304,34 +320,86 @@ public class AccountManagerForm : Form
         UpdateButtons();
     }
 
+    private void UpdateAccountAndSync(bool pollNow, int selectIdx, Action<AccountRecord> edit, string accId, string accEmail)
+    {
+        SetBusy(true, pollNow ? "Polling quotas and updating HUD..." : "Updating HUD...");
+        ThreadPool.QueueUserWorkItem(delegate {
+            List<AccountRecord> finalList = null;
+            try
+            {
+                List<AccountRecord> snap;
+                VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
+                {
+                    int i = VaultAndAuth.FindAccountIndex(latest, accId, null);
+                    if (i < 0) i = VaultAndAuth.FindAccountIndex(latest, accEmail, null);
+                    if (i < 0) return false;
+                    edit(latest[i]);
+                    return true;
+                }, out snap);
+
+                if (pollNow && snap.Count > 0)
+                {
+                    List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
+                    QuotaPoller.PollAll(snap);
+                    VaultAndAuth.ApplyPollResults(snap, beforePoll, out finalList);
+                }
+                else
+                {
+                    finalList = snap;
+                    VaultAndAuth.SyncToMultiGravity(finalList);
+                }
+                QuotaPoller.SyncToRainmeter(finalList, incPath);
+            }
+            catch { }
+            FinishSyncUi(finalList, selectIdx);
+        });
+    }
+
     private void SyncAndRefreshHud(bool pollNow, int selectIdx)
     {
         SetBusy(true, pollNow ? "Polling quotas and updating HUD..." : "Updating HUD...");
         ThreadPool.QueueUserWorkItem(delegate {
+            List<AccountRecord> finalList = null;
             try
             {
-                if (pollNow && accounts.Count > 0) QuotaPoller.PollAll(accounts);
-                VaultAndAuth.SaveVault(accounts);
-                QuotaPoller.SyncToRainmeter(accounts, incPath);
+                List<AccountRecord> snap = VaultAndAuth.LoadVault();
+                if (pollNow && snap.Count > 0)
+                {
+                    List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
+                    QuotaPoller.PollAll(snap);
+                    VaultAndAuth.ApplyPollResults(snap, beforePoll, out finalList);
+                }
+                else
+                {
+                    finalList = snap;
+                    VaultAndAuth.SyncToMultiGravity(finalList);
+                }
+                QuotaPoller.SyncToRainmeter(finalList, incPath);
             }
             catch { }
-            try
-            {
-                BeginInvoke((MethodInvoker)delegate {
-                    ReloadList(selectIdx);
-                    bool anyFailed = accounts.Exists(delegate(AccountRecord a) { return a.AuthFailed; });
-                    SetBusy(false, anyFailed ? null : ("Synced " + accounts.Count + " account(s) to Rainmeter HUD."));
-                });
-            }
-            catch { }
+            FinishSyncUi(finalList, selectIdx);
         });
+    }
+
+    private void FinishSyncUi(List<AccountRecord> finalList, int selectIdx)
+    {
+        try
+        {
+            BeginInvoke((MethodInvoker)delegate {
+                ReloadList(selectIdx);
+                bool anyFailed = (finalList ?? accounts).Exists(delegate(AccountRecord a) { return a.AuthFailed; });
+                SetBusy(false, anyFailed ? null : ("Synced " + accounts.Count + " account(s) to Rainmeter HUD."));
+            });
+        }
+        catch { }
     }
 
     private void DoRefreshToken()
     {
         int idx = SelectedIdx;
         if (isBusy || idx < 0 || idx >= accounts.Count) return;
-        AccountRecord acc = accounts[idx];
+        AccountRecord acc = accounts[idx].Clone();
+        AccountRecord before = acc.Clone();
 
         SetBusy(true, "Refreshing token & quota for " + acc.Email + "...");
         ThreadPool.QueueUserWorkItem(delegate {
@@ -343,6 +411,8 @@ public class AccountManagerForm : Form
                 {
                     QuotaPoller.PollCloudCode(acc);
                 }
+                List<AccountRecord> merged;
+                VaultAndAuth.ApplyPollResults(new List<AccountRecord> { acc }, new List<AccountRecord> { before }, out merged);
             }
             catch { tokenOk = false; }
 
@@ -363,10 +433,12 @@ public class AccountManagerForm : Form
                         }
                         else
                         {
-                            acc.AuthFailed = true;
-                            acc.AuthError = "TOKEN_EXPIRED";
-                            acc.AuthErrorUrl = "";
-                            SyncAndRefreshHud(false, idx);
+                            UpdateAccountAndSync(false, idx, delegate(AccountRecord target)
+                            {
+                                target.AuthFailed = true;
+                                target.AuthError = "TOKEN_EXPIRED";
+                                target.AuthErrorUrl = "";
+                            }, acc.Id, acc.Email);
                         }
                     }
                     else if (acc.AuthFailed && string.Equals(acc.AuthError, "VALIDATION_REQUIRED", StringComparison.OrdinalIgnoreCase))
@@ -429,13 +501,38 @@ public class AccountManagerForm : Form
                         SetBusy(false, "Re-authentication cancelled or timed out.");
                         return;
                     }
-                    acc.AccessToken = renewed.AccessToken;
-                    acc.RefreshToken = renewed.RefreshToken;
-                    acc.IdToken = renewed.IdToken;
-                    acc.ExpiresAt = renewed.ExpiresAt;
-                    acc.RawBlob = renewed.RawBlob;
-                    acc.AuthFailed = false;
-                    if (acc.IsActive) VaultAndAuth.ActivateInIde(acc);
+                    if (!string.IsNullOrEmpty(acc.Email) && !string.Equals(renewed.Email, acc.Email, StringComparison.OrdinalIgnoreCase))
+                    {
+                        SetBusy(false, "Re-authentication aborted: account mismatch.");
+                        MessageBox.Show(this,
+                            "Signed in as '" + renewed.Email + "', which does not match '" + acc.Email + "'.\n\nRe-authentication aborted so the existing account was not overwritten.",
+                            "Account Mismatch",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                        return;
+                    }
+                    AccountRecord toActivate = null;
+                    List<AccountRecord> snap;
+                    bool saved = VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
+                    {
+                        int i = VaultAndAuth.FindAccountIndex(latest, acc.Id, null);
+                        if (i < 0) i = VaultAndAuth.FindAccountIndex(latest, acc.Email, null);
+                        if (i < 0) return false;
+                        AccountRecord target = latest[i];
+                        target.AccessToken = renewed.AccessToken;
+                        if (!string.IsNullOrEmpty(renewed.RefreshToken)) target.RefreshToken = renewed.RefreshToken;
+                        if (!string.IsNullOrEmpty(renewed.IdToken)) target.IdToken = renewed.IdToken;
+                        target.ExpiresAt = renewed.ExpiresAt;
+                        target.RawBlob = renewed.RawBlob;
+                        target.ProjectId = renewed.ProjectId;
+                        target.AuthFailed = false;
+                        target.AuthError = "";
+                        target.AuthErrorUrl = "";
+                        VaultAndAuth.ApplySyncTokenMetadata(target, true);
+                        if (target.IsActive) toActivate = target.Clone();
+                        return true;
+                    }, out snap);
+                    if (saved && toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
                     SyncAndRefreshHud(true, idx);
                     MessageBox.Show(this, "Account " + acc.Email + " re-authenticated successfully!", "Authentication Successful", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 });
@@ -466,25 +563,40 @@ public class AccountManagerForm : Form
                         SetBusy(false, "Sign-in cancelled or timed out.");
                         return;
                     }
-                    accounts = VaultAndAuth.LoadVault();
-                    int existing = accounts.FindIndex(delegate(AccountRecord a) { return string.Equals(a.Email, created.Email, StringComparison.OrdinalIgnoreCase); });
-                    int targetIdx;
-                    if (existing >= 0)
+                    int targetIdx = 0;
+                    AccountRecord toActivate = null;
+                    List<AccountRecord> snap;
+                    bool saved = VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
                     {
-                        created.IsActive = accounts[existing].IsActive;
-                        created.IsVisible = accounts[existing].IsVisible;
-                        if (string.IsNullOrEmpty(label)) created.Label = accounts[existing].Label;
-                        accounts[existing] = created;
-                        targetIdx = existing;
-                    }
-                    else
-                    {
-                        created.IsActive = (accounts.Count == 0);
-                        created.IsVisible = true;
-                        accounts.Add(created);
-                        targetIdx = accounts.Count - 1;
-                    }
-                    if (created.IsActive) VaultAndAuth.ActivateInIde(created);
+                        int existing = latest.FindIndex(delegate(AccountRecord a) { return string.Equals(a.Email, created.Email, StringComparison.OrdinalIgnoreCase); });
+                        if (existing >= 0)
+                        {
+                            AccountRecord target = latest[existing];
+                            target.AccessToken = created.AccessToken;
+                            if (!string.IsNullOrEmpty(created.RefreshToken)) target.RefreshToken = created.RefreshToken;
+                            if (!string.IsNullOrEmpty(created.IdToken)) target.IdToken = created.IdToken;
+                            target.ExpiresAt = created.ExpiresAt;
+                            target.RawBlob = created.RawBlob;
+                            target.ProjectId = created.ProjectId;
+                            target.AuthFailed = false;
+                            target.AuthError = "";
+                            target.AuthErrorUrl = "";
+                            if (!string.IsNullOrEmpty(label)) target.Label = label;
+                            VaultAndAuth.ApplySyncTokenMetadata(target, true);
+                            if (target.IsActive) toActivate = target.Clone();
+                            targetIdx = existing;
+                        }
+                        else
+                        {
+                            created.IsActive = (latest.Count == 0);
+                            created.IsVisible = true;
+                            latest.Add(created);
+                            if (created.IsActive) toActivate = created.Clone();
+                            targetIdx = latest.Count - 1;
+                        }
+                        return true;
+                    }, out snap);
+                    if (saved && toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
                     SyncAndRefreshHud(true, targetIdx);
                 });
             }
@@ -496,8 +608,22 @@ public class AccountManagerForm : Form
     {
         int idx = SelectedIdx;
         if (isBusy || idx < 0 || idx >= accounts.Count) return;
-        for (int i = 0; i < accounts.Count; i++) accounts[i].IsActive = (i == idx);
-        VaultAndAuth.ActivateInIde(accounts[idx]);
+        string accId = accounts[idx].Id;
+        string accEmail = accounts[idx].Email;
+        AccountRecord toActivate = null;
+        List<AccountRecord> snap;
+        if (VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
+        {
+            int i = VaultAndAuth.FindAccountIndex(latest, accId, null);
+            if (i < 0) i = VaultAndAuth.FindAccountIndex(latest, accEmail, null);
+            if (i < 0) return false;
+            for (int k = 0; k < latest.Count; k++) latest[k].IsActive = (k == i);
+            toActivate = latest[i].Clone();
+            return true;
+        }, out snap))
+        {
+            if (toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
+        }
         SyncAndRefreshHud(true, idx);
     }
 
@@ -510,8 +636,22 @@ public class AccountManagerForm : Form
         {
             if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.InputValue))
             {
-                acc.Label = dlg.InputValue;
-                SyncAndRefreshHud(false, idx);
+                string newName = dlg.InputValue;
+                UpdateAccountAndSync(false, idx, delegate(AccountRecord target)
+                {
+                    target.Label = newName;
+                    if (string.Equals(target.SyncMode, "full_sync", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(target.SyncMode, "quota_only", StringComparison.OrdinalIgnoreCase))
+                    {
+                        target.UpdatedAt = DateTime.UtcNow.ToString("o");
+                        string st = target.SyncState ?? "";
+                        if (!string.Equals(st, "purge_pending", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase))
+                        {
+                            target.SyncState = "dirty_local";
+                        }
+                    }
+                }, acc.Id, acc.Email);
             }
         }
     }
@@ -521,10 +661,22 @@ public class AccountManagerForm : Form
         int idx = SelectedIdx;
         int target = idx + delta;
         if (isBusy || idx < 0 || target < 0 || target >= accounts.Count) return;
-        AccountRecord tmp = accounts[idx];
-        accounts[idx] = accounts[target];
-        accounts[target] = tmp;
-        SyncAndRefreshHud(false, target);
+        string accId = accounts[idx].Id;
+        string accEmail = accounts[idx].Email;
+        int newIdx = idx;
+        VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
+        {
+            int cur = VaultAndAuth.FindAccountIndex(latest, accId, null);
+            if (cur < 0) cur = VaultAndAuth.FindAccountIndex(latest, accEmail, null);
+            int dst = cur + delta;
+            if (cur < 0 || dst < 0 || dst >= latest.Count) return false;
+            AccountRecord tmp = latest[cur];
+            latest[cur] = latest[dst];
+            latest[dst] = tmp;
+            newIdx = dst;
+            return true;
+        });
+        SyncAndRefreshHud(false, newIdx);
     }
 
     private void DoRemove()
@@ -535,21 +687,44 @@ public class AccountManagerForm : Form
         using (AccountDialog dlg = new AccountDialog("remove", acc.Label + " (" + acc.Email + ")", theme))
         {
             if (dlg.ShowDialog(this) != DialogResult.OK) return;
-            bool wasActive = acc.IsActive;
-            accounts.RemoveAt(idx);
-            if (wasActive && accounts.Count > 0)
+            string accId = acc.Id;
+            string accEmail = acc.Email;
+            AccountRecord newActive = null;
+            int remainingCount = 0;
+            List<AccountRecord> snap;
+            if (VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
             {
-                accounts[0].IsActive = true;
-                VaultAndAuth.ActivateInIde(accounts[0]);
+                int i = VaultAndAuth.FindAccountIndex(latest, accId, null);
+                if (i < 0) i = VaultAndAuth.FindAccountIndex(latest, accEmail, null);
+                if (i < 0) return false;
+                bool wasActive = latest[i].IsActive;
+                latest.RemoveAt(i);
+                if (wasActive && latest.Count > 0)
+                {
+                    latest[0].IsActive = true;
+                    newActive = latest[0].Clone();
+                }
+                remainingCount = latest.Count;
+                return true;
+            }, out snap))
+            {
+                if (newActive != null) VaultAndAuth.ActivateInIde(newActive);
+                if (remainingCount == 0)
+                {
+                    VaultAndAuth.WriteTextAtomic(incPath, "[Variables]\r\nAccCount=0\r\n", new UnicodeEncoding(false, true));
+                    QuotaPoller.WriteSnapshotJson(snap);
+                    ReloadList(-1);
+                    QuotaPoller.NotifySyncTimestampOnly();
+                    return;
+                }
             }
-            SyncAndRefreshHud(false, Math.Min(idx, accounts.Count - 1));
+            SyncAndRefreshHud(false, Math.Min(idx, Math.Max(remainingCount - 1, 0)));
         }
     }
 
     private void DoRefreshAll()
     {
         if (isBusy) return;
-        accounts = VaultAndAuth.LoadVault();
         SyncAndRefreshHud(true, SelectedIdx);
     }
 }

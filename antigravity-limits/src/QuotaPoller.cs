@@ -259,13 +259,16 @@ public static class QuotaPoller
                         if (b == null || !b.ContainsKey("remainingFraction")) continue;
                         double f = Convert.ToDouble(b["remainingFraction"], CultureInfo.InvariantCulture);
                         string win = (b.ContainsKey("window") ? Convert.ToString(b["window"]) : Convert.ToString(b["displayName"])).ToLowerInvariant();
-                        string rst = FormatReset(b.ContainsKey("resetTime") ? Convert.ToString(b["resetTime"]) : "");
+                        string rawReset = b.ContainsKey("resetTime") ? Convert.ToString(b["resetTime"]) : "";
+                        string rst = FormatReset(rawReset);
                         bool wk = win.Contains("week") || win.Contains("wk") || win.Contains("7d");
-                        if (isA) { acc.HasArgon = true; acc.AWeekly = f; acc.AWeeklyReset = rst; }   // Argon is weekly-only
-                        if (isG) { if (wk) { acc.GWeekly = f; acc.GWeeklyReset = rst; } else { acc.GFiveH = f; acc.GFiveHReset = rst; } }
-                        if (isC) { if (wk) { acc.CWeekly = f; acc.CWeeklyReset = rst; } else { acc.CFiveH = f; acc.CFiveHReset = rst; } }
+                        if (isA) { acc.HasArgon = true; acc.AWeekly = f; acc.AWeeklyReset = rst; acc.AWeeklyResetAt = rawReset; }   // Argon is weekly-only
+                        if (isG) { if (wk) { acc.GWeekly = f; acc.GWeeklyReset = rst; acc.GWeeklyResetAt = rawReset; } else { acc.GFiveH = f; acc.GFiveHReset = rst; acc.GFiveHResetAt = rawReset; } }
+                        if (isC) { if (wk) { acc.CWeekly = f; acc.CWeeklyReset = rst; acc.CWeeklyResetAt = rawReset; } else { acc.CFiveH = f; acc.CFiveHReset = rst; acc.CFiveHResetAt = rawReset; } }
                     }
                 }
+                acc.QuotaUpdatedAt = DateTime.UtcNow.ToString("o");
+                acc.LastPolledBy = "local";
                 return;
             }
         }
@@ -278,7 +281,7 @@ public static class QuotaPoller
             if (configs == null) return;
 
             double minG = 2.0, minC = 2.0;
-            string rG = "--", rC = "--";
+            string rG = "--", rC = "--", rGRaw = "", rCRaw = "";
             foreach (object cObj in configs)
             {
                 Dictionary<string, object> c = cObj as Dictionary<string, object>;
@@ -287,12 +290,18 @@ public static class QuotaPoller
                 Dictionary<string, object> q = c.ContainsKey("quotaInfo") ? c["quotaInfo"] as Dictionary<string, object> : null;
                 if (q == null || !q.ContainsKey("remainingFraction")) continue;
                 double f = Convert.ToDouble(q["remainingFraction"], CultureInfo.InvariantCulture);
-                string rt = FormatReset(q.ContainsKey("resetTime") ? Convert.ToString(q["resetTime"]) : "");
-                if (lbl.Contains("gemini") && f < minG) { minG = f; rG = rt; }
-                else if ((lbl.Contains("claude") || lbl.Contains("opus") || lbl.Contains("sonnet") || lbl.Contains("gpt")) && f < minC) { minC = f; rC = rt; }
+                string rawRt = q.ContainsKey("resetTime") ? Convert.ToString(q["resetTime"]) : "";
+                string rt = FormatReset(rawRt);
+                if (lbl.Contains("gemini") && f < minG) { minG = f; rG = rt; rGRaw = rawRt; }
+                else if ((lbl.Contains("claude") || lbl.Contains("opus") || lbl.Contains("sonnet") || lbl.Contains("gpt")) && f < minC) { minC = f; rC = rt; rCRaw = rawRt; }
             }
-            if (minG <= 1.0) { acc.GFiveH = minG; acc.GFiveHReset = rG; }
-            if (minC <= 1.0) { acc.CFiveH = minC; acc.CFiveHReset = rC; }
+            if (minG <= 1.0) { acc.GFiveH = minG; acc.GFiveHReset = rG; acc.GFiveHResetAt = rGRaw; }
+            if (minC <= 1.0) { acc.CFiveH = minC; acc.CFiveHReset = rC; acc.CFiveHResetAt = rCRaw; }
+            if (minG <= 1.0 || minC <= 1.0)
+            {
+                acc.QuotaUpdatedAt = DateTime.UtcNow.ToString("o");
+                acc.LastPolledBy = "local";
+            }
         }
     }
 
@@ -327,7 +336,13 @@ public static class QuotaPoller
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:" + port + path);
             r.Method = "POST"; r.ContentType = "application/json"; r.Timeout = 2000;
             r.Headers["Connect-Protocol-Version"] = "1"; r.Headers["X-Codeium-Csrf-Token"] = csrf;
-            r.ServerCertificateValidationCallback = delegate { return true; };
+            // Language Server uses a local self-signed certificate; allow only loopback 127.0.0.1
+            r.ServerCertificateValidationCallback = delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate cert, System.Security.Cryptography.X509Certificates.X509Chain chain, System.Net.Security.SslPolicyErrors errors)
+            {
+                if (errors == System.Net.Security.SslPolicyErrors.None) return true;
+                HttpWebRequest req = sender as HttpWebRequest;
+                return req != null && req.RequestUri.IsLoopback && string.Equals(req.RequestUri.Host, "127.0.0.1", StringComparison.Ordinal);
+            };
             byte[] b = Encoding.UTF8.GetBytes(body);
             using (Stream s = r.GetRequestStream()) s.Write(b, 0, b.Length);
             using (HttpWebResponse resp = (HttpWebResponse)r.GetResponse())
@@ -387,7 +402,10 @@ public static class QuotaPoller
             int n = i + 1; AccountRecord a = visibleAccounts[i];
             int vaultIdx = accounts.IndexOf(a) + 1;
             WritePair(sb, "Acc" + n + "VaultIdx", vaultIdx.ToString());
+            WritePair(sb, "Acc" + n + "Id", a.Id ?? "");
             WritePair(sb, "Acc" + n + "Name", a.Label);
+            WritePair(sb, "Acc" + n + "SyncMode", a.SyncMode ?? "");
+            WritePair(sb, "Acc" + n + "PollSource", a.PollSource ?? "");
             WritePair(sb, "Acc" + n + "Active", a.IsActive ? "1" : "0");
             WritePair(sb, "Acc" + n + "AuthFailed", a.AuthFailed ? "1" : "0");
             WritePair(sb, "Acc" + n + "AuthError", a.AuthFailed ? (string.IsNullOrEmpty(a.AuthError) ? "TOKEN_EXPIRED" : a.AuthError) : "");
@@ -405,7 +423,8 @@ public static class QuotaPoller
             WritePair(sb, "Acc" + n + "AWeekly", a.AWeekly.ToString("0.00", CultureInfo.InvariantCulture));
             WritePair(sb, "Acc" + n + "AWeeklyReset", a.AWeeklyReset);
         }
-        File.WriteAllText(incPath, sb.ToString(), new UnicodeEncoding(false, true));
+        VaultAndAuth.WriteTextAtomic(incPath, sb.ToString(), new UnicodeEncoding(false, true));
+        WriteSnapshotJson(accounts);
 
         string metersPath = Path.Combine(Path.GetDirectoryName(incPath), "AccountsMeters.inc");
         bool metersChanged = EnsureAccountMeters(metersPath, Math.Max(count, 1));
@@ -483,8 +502,64 @@ public static class QuotaPoller
             sb.AppendFormat("[MeterAcc{0}AWeeklyBar]\r\nMeter=Shape\r\nMeterStyle=StyleBar\r\nX=18\r\n\r\n", i);
             sb.AppendFormat("[MeterAcc{0}Divider]\r\nMeter=Shape\r\nMeterStyle=StyleDivider\r\n\r\n", i);
         }
-        File.WriteAllText(metersPath, sb.ToString(), new UnicodeEncoding(false, true));
+        VaultAndAuth.WriteTextAtomic(metersPath, sb.ToString(), new UnicodeEncoding(false, true));
         return true;
+    }
+
+    // Writes a token-free display snapshot for thin clients (e.g. TrafficMonitor)
+    public static void WriteSnapshotJson(List<AccountRecord> accounts)
+    {
+        try
+        {
+            List<Dictionary<string, object>> items = new List<Dictionary<string, object>>();
+            if (accounts != null)
+            {
+                foreach (AccountRecord a in accounts)
+                {
+                    if (a == null) continue;
+                    Dictionary<string, object> o = new Dictionary<string, object>();
+                    o["id"] = a.Id ?? "";
+                    o["label"] = a.Label ?? "";
+                    o["email"] = a.Email ?? "";
+                    o["project_id"] = string.IsNullOrEmpty(a.ProjectId) ? "rising-fact-p41fc" : a.ProjectId;
+                    o["is_active"] = a.IsActive;
+                    o["is_visible"] = a.IsVisible;
+                    o["sync_mode"] = string.IsNullOrEmpty(a.SyncMode) ? "local_only" : a.SyncMode;
+                    o["sync_state"] = string.IsNullOrEmpty(a.SyncState) ? "local_only" : a.SyncState;
+                    o["poll_source"] = string.IsNullOrEmpty(a.PollSource) ? "local_poll" : a.PollSource;
+                    o["auth_gen"] = a.AuthGen.HasValue ? a.AuthGen.Value : 0L;
+                    o["quota_updated_at"] = a.QuotaUpdatedAt ?? "";
+                    o["last_polled_by"] = a.LastPolledBy ?? "";
+                    o["auth_failed"] = a.AuthFailed;
+                    o["auth_error"] = a.AuthError ?? "";
+                    o["auth_error_url"] = a.AuthErrorUrl ?? "";
+                    o["has_gemini"] = a.HasGemini;
+                    o["has_claude"] = a.HasClaude;
+                    o["has_argon"] = a.HasArgon;
+                    o["g_5h"] = a.GFiveH;
+                    o["g_5h_reset_at"] = a.GFiveHResetAt ?? "";
+                    o["g_wk"] = a.GWeekly;
+                    o["g_wk_reset_at"] = a.GWeeklyResetAt ?? "";
+                    o["c_5h"] = a.CFiveH;
+                    o["c_5h_reset_at"] = a.CFiveHResetAt ?? "";
+                    o["c_wk"] = a.CWeekly;
+                    o["c_wk_reset_at"] = a.CWeeklyResetAt ?? "";
+                    o["a_wk"] = a.AWeekly;
+                    o["a_wk_reset_at"] = a.AWeeklyResetAt ?? "";
+                    items.Add(o);
+                }
+            }
+
+            Dictionary<string, object> root = new Dictionary<string, object>();
+            root["schema_version"] = 1;
+            root["generated_at"] = DateTime.UtcNow.ToString("o");
+            root["source"] = "rainmeter_bridge";
+            root["accounts"] = items;
+
+            string snapshotPath = Path.Combine(VaultAndAuth.VaultDir, "snapshot.json");
+            VaultAndAuth.WriteTextAtomic(snapshotPath, VaultAndAuth.Json.Serialize(root), new UTF8Encoding(false));
+        }
+        catch { }
     }
 
     public static void NotifySyncTimestampOnly()

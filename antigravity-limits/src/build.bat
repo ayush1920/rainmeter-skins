@@ -19,7 +19,7 @@ if not exist "%OUT_DIR%" mkdir "%OUT_DIR%"
   /out:"%OUT_DIR%\AntigravityBridge.exe" ^
   /r:System.dll /r:System.Core.dll /r:System.Drawing.dll /r:System.Windows.Forms.dll ^
   /r:System.Security.dll /r:System.Management.dll /r:System.Web.Extensions.dll ^
-  AccountDialog.cs AccountManagerForm.cs VaultAndAuth.cs QuotaPoller.cs Program.cs
+  AssemblyInfo.cs AccountDialog.cs AccountManagerForm.cs VaultAndAuth.cs QuotaPoller.cs Program.cs
 
 if %ERRORLEVEL% equ 0 (
     echo [OK] Build successful! Output: %OUT_DIR%\AntigravityBridge.exe

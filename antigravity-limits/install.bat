@@ -14,9 +14,11 @@ echo.
 echo [*] Detecting Rainmeter skins directory...
 set "SKIN_PATH="
 
-:: Check Rainmeter.ini in %APPDATA%\Rainmeter\Rainmeter.ini
-for /f "usebackq delims=" %%I in (`powershell -NoProfile -Command "$ini = Join-Path $env:APPDATA 'Rainmeter\Rainmeter.ini'; if (Test-Path $ini) { foreach ($l in (Get-Content $ini)) { if ($l -match '^SkinPath=(.+)') { $Matches[1].Trim(); break } } }" 2^>nul`) do (
-    set "SKIN_PATH=%%I"
+:: Check Rainmeter.ini in %APPDATA%\Rainmeter\Rainmeter.ini (type decodes UTF-16 LE BOM)
+if exist "%APPDATA%\Rainmeter\Rainmeter.ini" (
+    for /f "usebackq tokens=1,* delims==" %%A in (`type "%APPDATA%\Rainmeter\Rainmeter.ini"`) do (
+        if /i "%%A"=="SkinPath" if not defined SKIN_PATH set "SKIN_PATH=%%B"
+    )
 )
 
 :: Fallback 1: Registry query
@@ -40,10 +42,13 @@ if not defined SKIN_PATH (
     )
 )
 
-:: Fallback 4: Windows Known Folder (MyDocuments)
+:: Fallback 4: Windows Known Folder (Personal / Documents)
 if not defined SKIN_PATH (
-    for /f "usebackq delims=" %%D in (`powershell -NoProfile -Command "[Environment]::GetFolderPath('MyDocuments')" 2^>nul`) do (
-        if exist "%%D\Rainmeter\Skins" set "SKIN_PATH=%%D\Rainmeter\Skins\"
+    for /f "tokens=2,*" %%A in ('reg query "HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders" /v "Personal" 2^>nul ^| findstr /i "Personal"') do (
+        call set "DOCS_DIR=%%B"
+    )
+    if defined DOCS_DIR (
+        if exist "%DOCS_DIR%\Rainmeter\Skins" set "SKIN_PATH=%DOCS_DIR%\Rainmeter\Skins\"
     )
 )
 
@@ -107,8 +112,15 @@ copy /y "skin\@Resources\HUDLayout.lua" "%RES_DIR%\" >nul
 copy /y "skin\@Resources\AccountsMeters.inc" "%RES_DIR%\" >nul
 copy /y "skin\@Resources\AntigravityBridge.exe" "%RES_DIR%\" >nul
 
-:: Create initial LiveQuota.inc and UserState.inc if they don't exist
-powershell -NoProfile -ExecutionPolicy Bypass -Command "$res = [System.Environment]::ExpandEnvironmentVariables('%RES_DIR%'); $utf16 = New-Object System.Text.UnicodeEncoding($false, $true); $live = Join-Path $res 'LiveQuota.inc'; $state = Join-Path $res 'UserState.inc'; if (-not (Test-Path $live)) { [System.IO.File]::WriteAllText($live, \"[Variables]`r`nAccCount=0`r`n\", $utf16) }; if (-not (Test-Path $state)) { [System.IO.File]::WriteAllText($state, \"[Variables]`r`nTheme=obsidian`r`nWidgetAlpha=155`r`n\", $utf16) }"
+:: Create initial LiveQuota.inc and UserState.inc from static UTF-16 LE templates if missing
+if not exist "%RES_DIR%\LiveQuota.inc" copy /y "skin\@Resources\LiveQuota.default.inc" "%RES_DIR%\LiveQuota.inc" >nul
+if not exist "%RES_DIR%\UserState.inc" copy /y "skin\@Resources\UserState.default.inc" "%RES_DIR%\UserState.inc" >nul
+
+:: If a shared Antigravity vault already exists (e.g. from AgVerse/TrafficMonitor), populate LiveQuota.inc immediately
+if exist "%LOCALAPPDATA%\AntigravityQuota\vault.dat" (
+    echo [*] Existing Antigravity vault detected. Syncing accounts to HUD...
+    "%RES_DIR%\AntigravityBridge.exe" sync
+)
 
 echo [+] Files deployed successfully to:
 echo     "%TARGET_DIR%"
@@ -123,9 +135,9 @@ if not exist "%RM_EXE%" set "RM_EXE=%ProgramFiles(x86)%\Rainmeter\Rainmeter.exe"
 if exist "%RM_EXE%" (
     echo [*] Refreshing Rainmeter and activating AntigravityQuota HUD...
     "%RM_EXE%" !RefreshApp
-    ping -n 2 127.0.0.1 >nul
+    timeout /t 1 /nobreak >nul
     "%RM_EXE%" !ActivateConfig "AntigravityQuota\QuotaHUD" "QuotaHUD.ini"
-    ping -n 2 127.0.0.1 >nul
+    timeout /t 1 /nobreak >nul
     "%RM_EXE%" !Refresh "AntigravityQuota\QuotaHUD"
     echo [+] Skin activated!
 ) else (

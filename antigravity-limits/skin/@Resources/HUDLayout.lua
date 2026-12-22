@@ -548,6 +548,26 @@ local function updateFooterText()
     setOpt("MeterFooterStatus", "Text", str .. "  /  Poll: 5m")
 end
 
+local function sanitizeKey(raw)
+    local s = tostring(raw or ""):gsub("[^%w_%-]", "")
+    return s
+end
+
+local function accStateKey(a, suffix)
+    if a and a.accId and a.accId ~= "" then
+        return "AccId_" .. a.accId .. "_" .. suffix
+    end
+    return "Acc" .. tostring((a and (a.vaultIdx or a.id)) or 1) .. suffix
+end
+
+local function getAccStateVar(accId, vaultIdx, suffix, defaultVal)
+    if accId and accId ~= "" then
+        local v = SKIN:GetVariable("AccId_" .. accId .. "_" .. suffix, "")
+        if v ~= nil and v ~= "" then return tostring(v) end
+    end
+    return tostring(SKIN:GetVariable("Acc" .. tostring(vaultIdx) .. suffix, defaultVal))
+end
+
 local function loadAccountsFromVars()
     local rawCount = tonumber(SKIN:GetVariable("AccCount", "0")) or 0
     local count = math.max(0, rawCount)
@@ -559,16 +579,18 @@ local function loadAccountsFromVars()
     for i = 1, count do
         local defName = (i == 1) and "Work" or ((i == 2) and "Personal Pro" or ("Account " .. i))
         local vVaultIdx = tonumber(SKIN:GetVariable("Acc" .. i .. "VaultIdx", tostring(i))) or i
+        local vAccId = sanitizeKey(SKIN:GetVariable("Acc" .. i .. "Id", ""))
         local defOpen = (i == 1) and "1" or "0"
         local defClaude = (i == 1) and "1" or "0"
-        local vOpen = tostring(SKIN:GetVariable("Acc" .. vVaultIdx .. "Open", defOpen))
-        local vClaude = tostring(SKIN:GetVariable("Acc" .. vVaultIdx .. "ClaudeOpen", defClaude))
-        local vSum = tostring(SKIN:GetVariable("Acc" .. vVaultIdx .. "SummaryModel", "AUTO")):upper()
+        local vOpen = getAccStateVar(vAccId, vVaultIdx, "Open", defOpen)
+        local vClaude = getAccStateVar(vAccId, vVaultIdx, "ClaudeOpen", defClaude)
+        local vSum = getAccStateVar(vAccId, vVaultIdx, "SummaryModel", "AUTO"):upper()
         local vAuth = tostring(SKIN:GetVariable("Acc" .. i .. "AuthFailed", "0"))
         local vAuthErr = tostring(SKIN:GetVariable("Acc" .. i .. "AuthError", ""))
 
         table.insert(accs, {
             id = i,
+            accId = vAccId,
             vaultIdx = vVaultIdx,
             name = SKIN:GetVariable("Acc" .. i .. "Name", defName),
             authFailed = (vAuth == "1" or vAuth == "true"),
@@ -688,23 +710,25 @@ function OnBridgeSync()
     layout()
 end
 
+local function bridgeTargetArg(idx)
+    local a = accs[idx]
+    if a and a.accId and a.accId ~= "" then return "id:" .. a.accId end
+    return tostring((a and a.vaultIdx) or idx)
+end
+
 function ManageAccounts() launchBridgeGui("manage " .. state.theme) end
 function AddAccount() launchBridgeGui("add " .. state.theme) end
 function RenameAccount(idx)
-    local vIdx = (accs[idx] and accs[idx].vaultIdx) or idx
-    launchBridgeGui("rename " .. tostring(vIdx) .. " " .. state.theme)
+    launchBridgeGui("rename " .. bridgeTargetArg(idx) .. " " .. state.theme)
 end
 function RemoveAccount(idx)
-    local vIdx = (accs[idx] and accs[idx].vaultIdx) or idx
-    launchBridgeGui("remove " .. tostring(vIdx) .. " " .. state.theme)
+    launchBridgeGui("remove " .. bridgeTargetArg(idx) .. " " .. state.theme)
 end
 function ActivateAccount(idx)
-    local vIdx = (accs[idx] and accs[idx].vaultIdx) or idx
-    runBridge("activate " .. tostring(vIdx))
+    runBridge("activate " .. bridgeTargetArg(idx))
 end
 
 function SyncNow()
-    lastSyncTime = os.time()
     setOpt("MeterFooterSyncBtn", "Text", "...")
     setOpt("MeterFooterStatus", "Text", "Syncing...  /  Poll: 5m")
     SKIN:Bang("!UpdateMeter", "MeterFooterSyncBtn")
@@ -744,7 +768,7 @@ function ToggleAcc(id)
     for _, a in ipairs(accs) do
         if a.id == n then
             a.open = not a.open
-            persist("Acc" .. (a.vaultIdx or a.id) .. "Open", a.open and "1" or "0")
+            persist(accStateKey(a, "Open"), a.open and "1" or "0")
         end
     end
     layout()
@@ -756,7 +780,7 @@ function SetAccOpen(id, isOpen)
     for _, a in ipairs(accs) do
         if a.id == n then
             a.open = stateBool
-            persist("Acc" .. (a.vaultIdx or a.id) .. "Open", a.open and "1" or "0")
+            persist(accStateKey(a, "Open"), a.open and "1" or "0")
         end
     end
     layout()
@@ -768,7 +792,7 @@ function SetSummaryModel(accId, modelKey)
     for _, a in ipairs(accs) do
         if a.id == n then
             a.summaryModel = m
-            persist("Acc" .. (a.vaultIdx or a.id) .. "SummaryModel", m)
+            persist(accStateKey(a, "SummaryModel"), m)
         end
     end
     layout()
@@ -781,7 +805,7 @@ function ToggleAll()
     end
     for _, a in ipairs(accs) do
         a.open = not allOpen
-        persist("Acc" .. (a.vaultIdx or a.id) .. "Open", a.open and "1" or "0")
+        persist(accStateKey(a, "Open"), a.open and "1" or "0")
     end
     layout()
 end
@@ -791,7 +815,7 @@ function ToggleClaude(accId)
     for _, a in ipairs(accs) do
         if a.id == n then
             a.claudeOpen = not a.claudeOpen
-            persist("Acc" .. (a.vaultIdx or a.id) .. "ClaudeOpen", a.claudeOpen and "1" or "0")
+            persist(accStateKey(a, "ClaudeOpen"), a.claudeOpen and "1" or "0")
         end
     end
     layout()
