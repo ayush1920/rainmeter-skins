@@ -14,12 +14,14 @@ public class AccountManagerForm : Form
     private readonly string incPath;
     private List<AccountRecord> accounts;
     private ListView listView;
+    private ContextMenuStrip rowMenu;
+    private ToolStripMenuItem menuSetActive, menuModeRoot, menuModeLocal, menuModeQuota, menuModeQuotaHidden, menuModeFullServer, menuModeFullLocal, menuAlias, menuForcePush, menuKeepServer, menuDetach;
     private Label statusLabel;
-    private Button btnAdd, btnActivate, btnRefreshToken, btnRename, btnRemove, btnUp, btnDown, btnRefresh;
+    private Button btnCloudSync, btnAdd, btnActivate, btnRefreshToken, btnRename, btnRemove, btnUp, btnDown, btnRefresh;
     private bool isBusy = false;
     private bool isUpdatingList = false;
 
-    private readonly Color bgColor, panelBg, fgColor, subColor, btnBg, accentGreen, accentBlue, accentRed;
+    private readonly Color bgColor, panelBg, fgColor, subColor, btnBg, accentGreen, accentBlue, accentWarn, accentRed;
 
     public AccountManagerForm(string theme, string incPath)
     {
@@ -34,6 +36,7 @@ public class AccountManagerForm : Form
         btnBg       = isFrost ? Color.FromArgb(226, 232, 240) : Color.FromArgb(28, 36, 56);
         accentGreen = isFrost ? Color.FromArgb(5, 150, 105)   : Color.FromArgb(16, 185, 129);
         accentBlue  = isFrost ? Color.FromArgb(2, 132, 199)   : Color.FromArgb(56, 189, 248);
+        accentWarn  = isFrost ? Color.FromArgb(180, 83, 9)    : Color.FromArgb(250, 204, 21);
         accentRed   = isFrost ? Color.FromArgb(220, 38, 38)   : Color.FromArgb(239, 68, 68);
 
         Text = "Antigravity Quota - Account Manager";
@@ -45,11 +48,11 @@ public class AccountManagerForm : Form
         BackColor = bgColor;
         ForeColor = fgColor;
         Font = new Font("Segoe UI", 9.5f);
-        ClientSize = new Size(780, 440);
-        MinimumSize = new Size(740, 360);
+        ClientSize = new Size(880, 440);
+        MinimumSize = new Size(820, 360);
 
         Label title = new Label();
-        title.Text = "LINKED GOOGLE ACCOUNTS (Check to show on HUD)";
+        title.Text = "LINKED GOOGLE ACCOUNTS (Check to show on HUD · Right-click row for sync mode)";
         title.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
         title.ForeColor = subColor;
         title.Location = new Point(16, 14);
@@ -62,9 +65,14 @@ public class AccountManagerForm : Form
         btnAdd.Click += delegate { DoAdd(); };
         Controls.Add(btnAdd);
 
+        btnCloudSync = MakeBtn("Cloud Sync…", new Point(ClientSize.Width - 16 - 130 - 8 - 114, 10), new Size(114, 30), btnBg, fgColor, false);
+        btnCloudSync.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        btnCloudSync.Click += delegate { DoOpenCloudSync(); };
+        Controls.Add(btnCloudSync);
+
         listView = new ListView();
         listView.Location = new Point(16, 48);
-        listView.Size = new Size(748, 300);
+        listView.Size = new Size(848, 300);
         listView.Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
         listView.View = View.Details;
         listView.FullRowSelect = true;
@@ -75,10 +83,11 @@ public class AccountManagerForm : Form
         listView.BorderStyle = BorderStyle.FixedSingle;
         listView.BackColor = panelBg;
         listView.ForeColor = fgColor;
-        listView.Columns.Add("Show on HUD", 145);
-        listView.Columns.Add("Email", 240);
-        listView.Columns.Add("IDE Active", 85);
-        listView.Columns.Add("Status / Quota", 155);
+        listView.Columns.Add("Show on HUD", 136);
+        listView.Columns.Add("Email", 230);
+        listView.Columns.Add("Sync", 122);
+        listView.Columns.Add("IDE Active", 76);
+        listView.Columns.Add("Status / Quota", 150);
         listView.SelectedIndexChanged += delegate { UpdateButtons(); };
         listView.DoubleClick += delegate { DoRename(); };
         listView.ItemChecked += delegate(object sender, ItemCheckedEventArgs e)
@@ -93,24 +102,16 @@ public class AccountManagerForm : Form
                     accounts[idx].IsVisible = wantVisible;
                     string accId = accounts[idx].Id;
                     string accEmail = accounts[idx].Email;
-                    UpdateAccountAndSync(wantVisible, idx, delegate(AccountRecord target)
+                    // IsVisible is strictly local (F-46) — do NOT bump UpdatedAt or mark dirty_local
+                    UpdateAccountAndSync(wantVisible, false, idx, delegate(AccountRecord target)
                     {
                         target.IsVisible = wantVisible;
-                        if (string.Equals(target.SyncMode, "full_sync", StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(target.SyncMode, "quota_only", StringComparison.OrdinalIgnoreCase))
-                        {
-                            target.UpdatedAt = DateTime.UtcNow.ToString("o");
-                            string st = target.SyncState ?? "";
-                            if (!string.Equals(st, "purge_pending", StringComparison.OrdinalIgnoreCase) &&
-                                !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase))
-                            {
-                                target.SyncState = "dirty_local";
-                            }
-                        }
                     }, accId, accEmail);
                 }
             }
         };
+        BuildRowContextMenu();
+        listView.ContextMenuStrip = rowMenu;
         Controls.Add(listView);
 
         int rowY = 360;
@@ -157,7 +158,7 @@ public class AccountManagerForm : Form
 
         statusLabel = new Label();
         statusLabel.Location = new Point(16, 404);
-        statusLabel.Size = new Size(748, 24);
+        statusLabel.Size = new Size(848, 24);
         statusLabel.Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right;
         statusLabel.ForeColor = subColor;
         statusLabel.Text = "Ready. Unlimited accounts supported.";
@@ -172,10 +173,64 @@ public class AccountManagerForm : Form
         };
     }
 
+    private void BuildRowContextMenu()
+    {
+        rowMenu = new ContextMenuStrip();
+        menuSetActive = new ToolStripMenuItem("Set IDE Active", null, delegate { DoActivate(); });
+        menuModeRoot = new ToolStripMenuItem("Sync Mode");
+        menuModeLocal = new ToolStripMenuItem("Local Only", null, delegate { SetAccountSyncMode("local_only", "local_poll", false); });
+        menuModeQuota = new ToolStripMenuItem("Quota Only", null, delegate { SetAccountSyncMode("quota_only", "local_poll", false); });
+        menuModeQuotaHidden = new ToolStripMenuItem("Quota Only (hide email)", null, delegate { SetAccountSyncMode("quota_only", "local_poll", true); });
+        menuModeFullServer = new ToolStripMenuItem("Full Sync — Server 24/7 Poll", null, delegate { SetAccountSyncMode("full_sync", "server_poll", false); });
+        menuModeFullLocal = new ToolStripMenuItem("Full Sync — Local Poll", null, delegate { SetAccountSyncMode("full_sync", "local_poll", false); });
+        menuModeRoot.DropDownItems.Add(menuModeLocal);
+        menuModeRoot.DropDownItems.Add(menuModeQuota);
+        menuModeRoot.DropDownItems.Add(menuModeQuotaHidden);
+        menuModeRoot.DropDownItems.Add(new ToolStripSeparator());
+        menuModeRoot.DropDownItems.Add(menuModeFullServer);
+        menuModeRoot.DropDownItems.Add(menuModeFullLocal);
+
+        menuAlias = new ToolStripMenuItem("Set Alias…", null, delegate { DoSetAlias(); });
+        menuForcePush = new ToolStripMenuItem("Force Push to Hub", null, delegate { DoForcePush(); });
+        menuKeepServer = new ToolStripMenuItem("Keep Server Version", null, delegate { DoKeepServerVersion(); });
+        menuDetach = new ToolStripMenuItem("Detach to Local Only (keep on Hub)", null, delegate { DoDetachLocalOnly(); });
+
+        rowMenu.Items.Add(menuSetActive);
+        rowMenu.Items.Add(menuModeRoot);
+        rowMenu.Items.Add(menuAlias);
+        rowMenu.Items.Add(new ToolStripSeparator());
+        rowMenu.Items.Add(menuForcePush);
+        rowMenu.Items.Add(menuKeepServer);
+        rowMenu.Items.Add(menuDetach);
+
+        rowMenu.Opening += delegate(object sender, System.ComponentModel.CancelEventArgs e)
+        {
+            int idx = SelectedIdx;
+            if (isBusy || idx < 0 || accounts == null || idx >= accounts.Count) { e.Cancel = true; return; }
+            AccountRecord a = accounts[idx];
+            string mode = (a.SyncMode ?? "local_only").ToLowerInvariant();
+            string poll = (a.PollSource ?? "local_poll").ToLowerInvariant();
+            string st = (a.SyncState ?? "").ToLowerInvariant();
+            bool hideEmail = VaultAndAuth.GetExtraBool(a, "HideEmail", false);
+            bool hubActive = CloudConfig.Load().IsActive();
+
+            menuModeLocal.Checked = (mode == "local_only");
+            menuModeLocal.Text = (mode == "full_sync") ? "Local Only (purge from Hub)" : "Local Only";
+            menuModeQuota.Checked = (mode == "quota_only" && !hideEmail);
+            menuModeQuotaHidden.Checked = (mode == "quota_only" && hideEmail);
+            menuModeFullServer.Checked = (mode == "full_sync" && poll == "server_poll");
+            menuModeFullLocal.Checked = (mode == "full_sync" && poll != "server_poll");
+
+            menuForcePush.Enabled = hubActive && (mode != "local_only");
+            menuKeepServer.Enabled = hubActive && (mode != "local_only") && (st == "conflict" || st == "detached_remote_deleted" || st == "dirty_local");
+            menuDetach.Enabled = (mode != "local_only");
+        };
+    }
+
     private void AutoSizeEmailColumn()
     {
-        if (listView == null || listView.Columns.Count < 4) return;
-        int avail = listView.ClientSize.Width - listView.Columns[0].Width - listView.Columns[2].Width - listView.Columns[3].Width - 4;
+        if (listView == null || listView.Columns.Count < 5) return;
+        int avail = listView.ClientSize.Width - listView.Columns[0].Width - listView.Columns[2].Width - listView.Columns[3].Width - listView.Columns[4].Width - 4;
         if (avail > 140) listView.Columns[1].Width = avail;
     }
 
@@ -209,6 +264,7 @@ public class AccountManagerForm : Form
             statusLabel.ForeColor = subColor;
         }
         btnAdd.Enabled = !busy;
+        btnCloudSync.Enabled = !busy;
         btnRefresh.Enabled = !busy;
         UpdateButtons();
     }
@@ -251,19 +307,66 @@ public class AccountManagerForm : Form
         }
     }
 
+    private string FormatSyncCell(AccountRecord a, out Color col, out bool bold)
+    {
+        bold = false;
+        string mode = (a.SyncMode ?? "local_only").ToLowerInvariant();
+        string poll = (a.PollSource ?? "local_poll").ToLowerInvariant();
+        string st = (a.SyncState ?? "").ToLowerInvariant();
+        bool hideEmail = VaultAndAuth.GetExtraBool(a, "HideEmail", false);
+
+        if (st == "conflict") { col = accentRed; bold = true; return "CONFLICT"; }
+        if (st == "detached_remote_deleted") { col = accentRed; bold = true; return "DELETED"; }
+        if (st == "purge_pending") { col = accentWarn; return "purge…"; }
+
+        string label;
+        if (mode == "full_sync")
+        {
+            if (poll == "server_poll") { label = "full · server"; col = accentGreen; }
+            else { label = "full · local"; col = accentBlue; }
+        }
+        else if (mode == "quota_only")
+        {
+            label = hideEmail ? "quota (hidden)" : "quota_only";
+            col = accentBlue;
+        }
+        else
+        {
+            label = "local_only";
+            col = subColor;
+        }
+        if (st == "dirty_local" && mode != "local_only")
+        {
+            label += " · dirty";
+            col = accentWarn;
+        }
+        return label;
+    }
+
     private void ReloadList(int selectIdx)
     {
-        accounts = VaultAndAuth.LoadVault();
+        List<AccountRecord> loaded;
+        if (!VaultAndAuth.TryLoadVault(out loaded))
+        {
+            statusLabel.Text = "Error: could not read vault.dat (locked or corrupt). No changes written.";
+            statusLabel.ForeColor = accentRed;
+            UpdateButtons();
+            return;
+        }
+        accounts = loaded;
         isUpdatingList = true;
         listView.BeginUpdate();
         listView.Items.Clear();
         int failedCount = 0;
         int visibleCount = 0;
+        int conflictCount = 0;
         for (int i = 0; i < accounts.Count; i++)
         {
             AccountRecord a = accounts[i];
             if (a.AuthFailed) failedCount++;
             if (a.IsVisible) visibleCount++;
+            string st = (a.SyncState ?? "").ToLowerInvariant();
+            if (st == "conflict" || st == "detached_remote_deleted") conflictCount++;
 
             string statusTxt;
             if (a.AuthFailed)
@@ -280,20 +383,26 @@ public class AccountManagerForm : Form
                 statusTxt = a.HasArgon ? ("G:" + gPct + " A:" + ((int)Math.Round(a.AWeekly * 100.0)) + "%") : ("G:" + gPct + " wk:" + ((int)Math.Round(a.GWeekly * 100.0)) + "%");
             }
 
+            Color syncCol;
+            bool syncBold;
+            string syncTxt = FormatSyncCell(a, out syncCol, out syncBold);
+
             ListViewItem item = new ListViewItem(a.Label ?? "");
             item.Checked = a.IsVisible;
+            item.UseItemStyleForSubItems = false;
             item.SubItems.Add(a.Email ?? "");
+            ListViewItem.ListViewSubItem subSync = item.SubItems.Add(syncTxt);
+            subSync.ForeColor = syncCol;
+            if (syncBold) subSync.Font = new Font(listView.Font, FontStyle.Bold);
             item.SubItems.Add(a.IsActive ? "Active" : "");
             ListViewItem.ListViewSubItem subStatus = item.SubItems.Add(statusTxt);
             if (a.AuthFailed)
             {
-                item.UseItemStyleForSubItems = false;
                 subStatus.ForeColor = accentRed;
                 subStatus.Font = new Font(listView.Font, FontStyle.Bold);
             }
             else if (!a.IsVisible)
             {
-                item.UseItemStyleForSubItems = false;
                 subStatus.ForeColor = subColor;
             }
             listView.Items.Add(item);
@@ -307,51 +416,273 @@ public class AccountManagerForm : Form
             listView.Items[selectIdx].Focused = true;
         }
 
+        CloudConfig cfg = CloudConfig.Load();
         if (failedCount > 0)
         {
             statusLabel.Text = "Warning: " + failedCount + " account(s) need attention. Select an account to verify or refresh.";
             statusLabel.ForeColor = accentRed;
         }
+        else if (conflictCount > 0)
+        {
+            statusLabel.Text = "Sync attention: " + conflictCount + " account(s) in conflict or deleted on Hub. Right-click to resolve.";
+            statusLabel.ForeColor = accentWarn;
+        }
         else
         {
-            statusLabel.Text = accounts.Count + " account(s) linked (" + visibleCount + " shown on HUD). Unlimited supported.";
-            statusLabel.ForeColor = subColor;
+            string hubSuffix = cfg.Enabled
+                ? (cfg.Paused ? " · Hub: paused" : (" · Hub: " + (string.IsNullOrEmpty(cfg.LastHubStatus) ? "ready" : cfg.LastHubStatus)))
+                : " · Hub: off";
+            statusLabel.Text = accounts.Count + " account(s) linked (" + visibleCount + " shown on HUD)" + hubSuffix;
+            statusLabel.ForeColor = (cfg.Enabled && cfg.LastHubStatus == "err") ? accentRed : subColor;
         }
         UpdateButtons();
     }
 
-    private void UpdateAccountAndSync(bool pollNow, int selectIdx, Action<AccountRecord> edit, string accId, string accEmail)
+    private void DoOpenCloudSync()
     {
-        SetBusy(true, pollNow ? "Polling quotas and updating HUD..." : "Updating HUD...");
+        if (isBusy) return;
+        bool prevSort = CloudConfig.Load().SortByGemini;
+        using (CloudSyncDialog dlg = new CloudSyncDialog(theme))
+        {
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            if (dlg.SyncNowRequested)
+            {
+                RunHubSyncOnly(SelectedIdx, false);
+                return;
+            }
+        }
+        CloudConfig after = CloudConfig.Load();
+        List<AccountRecord> latest;
+        if (VaultAndAuth.TryLoadVault(out latest) && (after.SortByGemini != prevSort || !after.Enabled || after.Paused))
+        {
+            QuotaPoller.SyncToRainmeter(latest, incPath);
+        }
+        ReloadList(SelectedIdx);
+    }
+
+    private void RunHubSyncOnly(int selectIdx, bool forcePullAll)
+    {
+        SetBusy(true, forcePullAll ? "Pulling server version from Hub..." : "Syncing with Antigravity Hub...");
+        ThreadPool.QueueUserWorkItem(delegate {
+            SyncCycleResult res = null;
+            try
+            {
+                res = HubSyncClient.SyncCycle(incPath, forcePullAll);
+            }
+            catch (Exception ex)
+            {
+                res = new SyncCycleResult { Ok = false, Status = "err", Message = ex.Message };
+            }
+            try
+            {
+                BeginInvoke((MethodInvoker)delegate {
+                    ReloadList(selectIdx);
+                    if (res != null && !string.IsNullOrEmpty(res.Message))
+                    {
+                        statusLabel.Text = "Hub: " + res.Message;
+                        statusLabel.ForeColor = (res.Status == "err") ? accentRed : ((res.Status == "warn") ? accentWarn : subColor);
+                    }
+                    SetBusy(false, null);
+                });
+            }
+            catch { }
+        });
+    }
+
+    private void SetAccountSyncMode(string newMode, string newPollSource, bool hideEmail)
+    {
+        int idx = SelectedIdx;
+        if (isBusy || idx < 0 || accounts == null || idx >= accounts.Count) return;
+        AccountRecord acc = accounts[idx];
+        string accId = acc.Id;
+        string accEmail = acc.Email;
+        string prevMode = (acc.SyncMode ?? "local_only").ToLowerInvariant();
+        if (prevMode == "full_sync" && newMode == "local_only")
+        {
+            DialogResult dr = MessageBox.Show(this,
+                "Switch '" + acc.Label + "' to Local Only and PURGE its stored OAuth credentials from Antigravity Hub?",
+                "Downgrade Sync Mode",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning);
+            if (dr != DialogResult.Yes) return;
+        }
+        else if (prevMode == "full_sync" && newMode == "quota_only")
+        {
+            DialogResult dr = MessageBox.Show(this,
+                "Switch '" + acc.Label + "' to Quota Only and purge its stored OAuth tokens from Antigravity Hub?",
+                "Downgrade to Quota Only",
+                MessageBoxButtons.YesNo,
+                MessageBoxIcon.Question);
+            if (dr != DialogResult.Yes) return;
+        }
+
+        UpdateAccountAndSync(false, true, idx, delegate(AccountRecord target)
+        {
+            string oldMode = (target.SyncMode ?? "local_only").ToLowerInvariant();
+            target.SyncMode = newMode;
+            target.PollSource = (newMode == "full_sync") ? newPollSource : "local_poll";
+            VaultAndAuth.SetExtraBool(target, "HideEmail", newMode == "quota_only" && hideEmail);
+            target.UpdatedAt = DateTime.UtcNow.ToString("o");
+            if (oldMode == "full_sync" && (newMode == "quota_only" || newMode == "local_only"))
+            {
+                target.SyncState = "purge_pending";
+                VaultAndAuth.SetExtraStr(target, "ConflictReason", "");
+            }
+            else if (newMode == "local_only")
+            {
+                target.SyncState = "local_only";
+                VaultAndAuth.SetExtraStr(target, "ConflictReason", "");
+            }
+            else
+            {
+                string st = (target.SyncState ?? "").ToLowerInvariant();
+                if (st != "conflict" && st != "purge_pending")
+                    target.SyncState = "dirty_local";
+            }
+        }, accId, accEmail);
+    }
+
+    private void DoSetAlias()
+    {
+        int idx = SelectedIdx;
+        if (isBusy || idx < 0 || accounts == null || idx >= accounts.Count) return;
+        AccountRecord acc = accounts[idx];
+        string curAlias = VaultAndAuth.GetExtraStr(acc, "Alias", "");
+        using (AccountDialog dlg = new AccountDialog("alias", curAlias, theme))
+        {
+            if (dlg.ShowDialog(this) != DialogResult.OK) return;
+            string newAlias = dlg.InputValue;
+            UpdateAccountAndSync(false, true, idx, delegate(AccountRecord target)
+            {
+                VaultAndAuth.SetExtraStr(target, "Alias", newAlias);
+                if (string.Equals(target.SyncMode, "full_sync", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(target.SyncMode, "quota_only", StringComparison.OrdinalIgnoreCase))
+                {
+                    target.UpdatedAt = DateTime.UtcNow.ToString("o");
+                    string st = (target.SyncState ?? "").ToLowerInvariant();
+                    if (st != "purge_pending" && st != "detached_remote_deleted" && st != "conflict")
+                        target.SyncState = "dirty_local";
+                }
+            }, acc.Id, acc.Email);
+        }
+    }
+
+    private void DoForcePush()
+    {
+        int idx = SelectedIdx;
+        if (isBusy || idx < 0 || accounts == null || idx >= accounts.Count) return;
+        AccountRecord acc = accounts[idx];
+        UpdateAccountAndSync(false, true, idx, delegate(AccountRecord target)
+        {
+            if (string.Equals(target.SyncMode, "local_only", StringComparison.OrdinalIgnoreCase)) return;
+            VaultAndAuth.SetExtraBool(target, "ForceRestore", true);
+            VaultAndAuth.SetExtraStr(target, "ConflictReason", "");
+            target.UpdatedAt = DateTime.UtcNow.ToString("o");
+            if (string.Equals(target.SyncMode, "full_sync", StringComparison.OrdinalIgnoreCase))
+            {
+                target.AuthGen = (target.AuthGen.HasValue ? target.AuthGen.Value : 0L) + 1L;
+                target.TokenUpdatedAt = target.UpdatedAt;
+                target.RefreshOrigin = "manual_reauth";
+            }
+            target.SyncState = "dirty_local";
+        }, acc.Id, acc.Email);
+    }
+
+    private void DoKeepServerVersion()
+    {
+        int idx = SelectedIdx;
+        if (isBusy || idx < 0 || accounts == null || idx >= accounts.Count) return;
+        AccountRecord acc = accounts[idx];
+        string accId = acc.Id;
+        string accEmail = acc.Email;
+        List<AccountRecord> snap;
+        bool saved = VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
+        {
+            int i = VaultAndAuth.FindAccountIndex(latest, accId, null);
+            if (i < 0) i = VaultAndAuth.FindAccountIndex(latest, accEmail, null);
+            if (i < 0) return false;
+            latest[i].SyncState = "synced";
+            VaultAndAuth.SetExtraStr(latest[i], "ConflictReason", "");
+            VaultAndAuth.SetExtraBool(latest[i], "ForceRestore", false);
+            return true;
+        }, out snap);
+        if (!saved)
+        {
+            statusLabel.Text = "Error: could not update vault.dat.";
+            statusLabel.ForeColor = accentRed;
+            return;
+        }
+        RunHubSyncOnly(idx, true);
+    }
+
+    private void DoDetachLocalOnly()
+    {
+        int idx = SelectedIdx;
+        if (isBusy || idx < 0 || accounts == null || idx >= accounts.Count) return;
+        AccountRecord acc = accounts[idx];
+        string accId = acc.Id;
+        string accEmail = acc.Email;
+        CloudConfig.RecordLocalRemoval(accId);
+        UpdateAccountAndSync(false, false, idx, delegate(AccountRecord target)
+        {
+            target.SyncMode = "local_only";
+            target.PollSource = "local_poll";
+            target.SyncState = "local_only";
+            VaultAndAuth.SetExtraStr(target, "ConflictReason", "");
+            VaultAndAuth.SetExtraBool(target, "ForceRestore", false);
+        }, accId, accEmail);
+    }
+
+    private void UpdateAccountAndSync(bool pollNow, bool pushHub, int selectIdx, Action<AccountRecord> edit, string accId, string accEmail)
+    {
+        SetBusy(true, pollNow ? "Polling quotas and updating HUD..." : (pushHub ? "Saving and syncing with Hub..." : "Updating HUD..."));
         ThreadPool.QueueUserWorkItem(delegate {
             List<AccountRecord> finalList = null;
+            string errMsg = null;
             try
             {
                 List<AccountRecord> snap;
-                VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
+                if (!VaultAndAuth.UpdateVault(delegate(List<AccountRecord> latest)
                 {
                     int i = VaultAndAuth.FindAccountIndex(latest, accId, null);
                     if (i < 0) i = VaultAndAuth.FindAccountIndex(latest, accEmail, null);
                     if (i < 0) return false;
                     edit(latest[i]);
                     return true;
-                }, out snap);
-
-                if (pollNow && snap.Count > 0)
+                }, out snap))
                 {
-                    List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
-                    QuotaPoller.PollAll(snap);
-                    VaultAndAuth.ApplyPollResults(snap, beforePoll, out finalList);
+                    errMsg = "Could not save vault.dat (locked or corrupt).";
                 }
                 else
                 {
-                    finalList = snap;
-                    VaultAndAuth.SyncToMultiGravity(finalList);
+                    if (pollNow && snap.Count > 0)
+                    {
+                        List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
+                        QuotaPoller.PollAll(snap);
+                        if (!VaultAndAuth.ApplyPollResults(snap, beforePoll, out finalList))
+                            errMsg = "Poll finished, but vault.dat could not be updated.";
+                    }
+                    else
+                    {
+                        finalList = snap;
+                        VaultAndAuth.SyncToMultiGravity(finalList);
+                    }
+                    if (errMsg == null)
+                    {
+                        if (pushHub && CloudConfig.Load().IsActive())
+                        {
+                            SyncCycleResult sr = HubSyncClient.SyncCycle(incPath, false);
+                            if (sr != null && sr.Ran && !sr.Ok) errMsg = "Hub: " + sr.Message;
+                        }
+                        else
+                        {
+                            QuotaPoller.SyncToRainmeter(finalList, incPath);
+                        }
+                    }
                 }
-                QuotaPoller.SyncToRainmeter(finalList, incPath);
             }
-            catch { }
-            FinishSyncUi(finalList, selectIdx);
+            catch (Exception ex) { errMsg = ex.Message; }
+            FinishSyncUi(finalList, selectIdx, errMsg);
         });
     }
 
@@ -360,35 +691,63 @@ public class AccountManagerForm : Form
         SetBusy(true, pollNow ? "Polling quotas and updating HUD..." : "Updating HUD...");
         ThreadPool.QueueUserWorkItem(delegate {
             List<AccountRecord> finalList = null;
+            string errMsg = null;
             try
             {
-                List<AccountRecord> snap = VaultAndAuth.LoadVault();
-                if (pollNow && snap.Count > 0)
+                List<AccountRecord> snap;
+                if (!VaultAndAuth.TryLoadVault(out snap))
                 {
-                    List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
-                    QuotaPoller.PollAll(snap);
-                    VaultAndAuth.ApplyPollResults(snap, beforePoll, out finalList);
+                    errMsg = "Could not read vault.dat (locked or corrupt).";
                 }
                 else
                 {
-                    finalList = snap;
-                    VaultAndAuth.SyncToMultiGravity(finalList);
+                    if (pollNow && snap.Count > 0)
+                    {
+                        List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
+                        QuotaPoller.PollAll(snap);
+                        if (!VaultAndAuth.ApplyPollResults(snap, beforePoll, out finalList))
+                            errMsg = "Poll finished, but vault.dat could not be updated.";
+                    }
+                    else
+                    {
+                        finalList = snap;
+                        VaultAndAuth.SyncToMultiGravity(finalList);
+                    }
+                    if (errMsg == null)
+                    {
+                        if (pollNow && CloudConfig.Load().IsActive())
+                        {
+                            SyncCycleResult sr = HubSyncClient.SyncCycle(incPath, false);
+                            if (sr != null && sr.Ran && !sr.Ok) errMsg = "Hub: " + sr.Message;
+                        }
+                        else
+                        {
+                            QuotaPoller.SyncToRainmeter(finalList, incPath);
+                        }
+                    }
                 }
-                QuotaPoller.SyncToRainmeter(finalList, incPath);
             }
-            catch { }
-            FinishSyncUi(finalList, selectIdx);
+            catch (Exception ex) { errMsg = ex.Message; }
+            FinishSyncUi(finalList, selectIdx, errMsg);
         });
     }
 
-    private void FinishSyncUi(List<AccountRecord> finalList, int selectIdx)
+    private void FinishSyncUi(List<AccountRecord> finalList, int selectIdx, string errMsg)
     {
         try
         {
             BeginInvoke((MethodInvoker)delegate {
                 ReloadList(selectIdx);
-                bool anyFailed = (finalList ?? accounts).Exists(delegate(AccountRecord a) { return a.AuthFailed; });
-                SetBusy(false, anyFailed ? null : ("Synced " + accounts.Count + " account(s) to Rainmeter HUD."));
+                if (!string.IsNullOrEmpty(errMsg))
+                {
+                    SetBusy(false, errMsg);
+                    statusLabel.ForeColor = accentRed;
+                }
+                else
+                {
+                    bool anyFailed = (finalList ?? accounts).Exists(delegate(AccountRecord a) { return a.AuthFailed; });
+                    SetBusy(false, anyFailed ? null : ("Synced " + accounts.Count + " account(s) to Rainmeter HUD."));
+                }
             });
         }
         catch { }
@@ -404,12 +763,13 @@ public class AccountManagerForm : Form
         SetBusy(true, "Refreshing token & quota for " + acc.Email + "...");
         ThreadPool.QueueUserWorkItem(delegate {
             bool tokenOk = false;
+            bool quotaOk = false;
             try
             {
                 tokenOk = VaultAndAuth.RefreshIfNeeded(acc, force: true);
                 if (tokenOk)
                 {
-                    QuotaPoller.PollCloudCode(acc);
+                    quotaOk = QuotaPoller.PollCloudCode(acc);
                 }
                 List<AccountRecord> merged;
                 VaultAndAuth.ApplyPollResults(new List<AccountRecord> { acc }, new List<AccountRecord> { before }, out merged);
@@ -433,7 +793,7 @@ public class AccountManagerForm : Form
                         }
                         else
                         {
-                            UpdateAccountAndSync(false, idx, delegate(AccountRecord target)
+                            UpdateAccountAndSync(false, false, idx, delegate(AccountRecord target)
                             {
                                 target.AuthFailed = true;
                                 target.AuthError = "TOKEN_EXPIRED";
@@ -445,7 +805,7 @@ public class AccountManagerForm : Form
                     {
                         string verifyUrl = acc.AuthErrorUrl;
                         SyncAndRefreshHud(false, idx);
-                        if (!string.IsNullOrEmpty(verifyUrl))
+                        if (!string.IsNullOrEmpty(verifyUrl) && VaultAndAuth.IsValidHttpsUrl(verifyUrl))
                         {
                             DialogResult dr = MessageBox.Show(this,
                                 "The OAuth token for " + acc.Email + " is valid, but Google requires account verification before returning quota.\n\nOpen the Google verification page in your browser now? After verifying, click 'Verify Account' again.",
@@ -476,6 +836,15 @@ public class AccountManagerForm : Form
                             MessageBoxButtons.OK,
                             MessageBoxIcon.Warning);
                     }
+                    else if (!quotaOk)
+                    {
+                        SyncAndRefreshHud(false, idx);
+                        MessageBox.Show(this,
+                            "OAuth token refreshed for " + acc.Email + ", but fetching live quota failed (transient network/server error). Existing quota was kept.",
+                            "Quota Fetch Failed",
+                            MessageBoxButtons.OK,
+                            MessageBoxIcon.Warning);
+                    }
                     else
                     {
                         SyncAndRefreshHud(false, idx);
@@ -487,12 +856,30 @@ public class AccountManagerForm : Form
         });
     }
 
+    private Mutex TryAcquireAuthMutex()
+    {
+        Mutex m = new Mutex(false, "AntigravityRainmeterAuthMutex");
+        bool acquired = false;
+        try { acquired = m.WaitOne(0); }
+        catch (AbandonedMutexException) { acquired = true; }
+        if (!acquired) { m.Close(); return null; }
+        return m;
+    }
+
     private void DoReauth(AccountRecord acc, int idx)
     {
+        Mutex authMutex = TryAcquireAuthMutex();
+        if (authMutex == null)
+        {
+            MessageBox.Show(this, "Another Google sign-in is already in progress.", "Antigravity Quota", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
         SetBusy(true, "Waiting for browser sign-in for " + acc.Email + "...");
         ThreadPool.QueueUserWorkItem(delegate {
             AccountRecord renewed = null;
-            try { renewed = VaultAndAuth.LoginInBrowser(acc.Label); } catch { }
+            try { renewed = VaultAndAuth.LoginInBrowser(acc.Label); }
+            catch { }
+            finally { try { authMutex.ReleaseMutex(); } catch { } authMutex.Close(); }
             try
             {
                 BeginInvoke((MethodInvoker)delegate {
@@ -523,8 +910,8 @@ public class AccountManagerForm : Form
                         if (!string.IsNullOrEmpty(renewed.RefreshToken)) target.RefreshToken = renewed.RefreshToken;
                         if (!string.IsNullOrEmpty(renewed.IdToken)) target.IdToken = renewed.IdToken;
                         target.ExpiresAt = renewed.ExpiresAt;
-                        target.RawBlob = renewed.RawBlob;
                         target.ProjectId = renewed.ProjectId;
+                        target.RawBlob = VaultAndAuth.BuildBlob(target);
                         target.AuthFailed = false;
                         target.AuthError = "";
                         target.AuthErrorUrl = "";
@@ -532,7 +919,13 @@ public class AccountManagerForm : Form
                         if (target.IsActive) toActivate = target.Clone();
                         return true;
                     }, out snap);
-                    if (saved && toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
+                    if (!saved)
+                    {
+                        SetBusy(false, "Failed to save updated credentials to vault.dat.");
+                        MessageBox.Show(this, "Could not save re-authenticated credentials for " + acc.Email + " (account removed or vault locked).", "Save Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return;
+                    }
+                    if (toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
                     SyncAndRefreshHud(true, idx);
                     MessageBox.Show(this, "Account " + acc.Email + " re-authenticated successfully!", "Authentication Successful", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 });
@@ -550,11 +943,19 @@ public class AccountManagerForm : Form
             if (dlg.ShowDialog(this) != DialogResult.OK) return;
             label = dlg.InputValue;
         }
+        Mutex authMutex = TryAcquireAuthMutex();
+        if (authMutex == null)
+        {
+            MessageBox.Show(this, "Another Google sign-in is already in progress.", "Antigravity Quota", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
 
         SetBusy(true, "Waiting for Google Sign-In in browser...");
         ThreadPool.QueueUserWorkItem(delegate {
             AccountRecord created = null;
-            try { created = VaultAndAuth.LoginInBrowser(label); } catch { }
+            try { created = VaultAndAuth.LoginInBrowser(label); }
+            catch { }
+            finally { try { authMutex.ReleaseMutex(); } catch { } authMutex.Close(); }
             try
             {
                 BeginInvoke((MethodInvoker)delegate {
@@ -576,8 +977,8 @@ public class AccountManagerForm : Form
                             if (!string.IsNullOrEmpty(created.RefreshToken)) target.RefreshToken = created.RefreshToken;
                             if (!string.IsNullOrEmpty(created.IdToken)) target.IdToken = created.IdToken;
                             target.ExpiresAt = created.ExpiresAt;
-                            target.RawBlob = created.RawBlob;
                             target.ProjectId = created.ProjectId;
+                            target.RawBlob = VaultAndAuth.BuildBlob(target);
                             target.AuthFailed = false;
                             target.AuthError = "";
                             target.AuthErrorUrl = "";
@@ -596,7 +997,13 @@ public class AccountManagerForm : Form
                         }
                         return true;
                     }, out snap);
-                    if (saved && toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
+                    if (!saved)
+                    {
+                        SetBusy(false, "Failed to save account to vault.dat.");
+                        MessageBox.Show(this, "Could not save account " + created.Email + " (vault locked or corrupt).", "Save Failed", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                        return;
+                    }
+                    if (toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
                     SyncAndRefreshHud(true, targetIdx);
                 });
             }
@@ -637,7 +1044,7 @@ public class AccountManagerForm : Form
             if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.InputValue))
             {
                 string newName = dlg.InputValue;
-                UpdateAccountAndSync(false, idx, delegate(AccountRecord target)
+                UpdateAccountAndSync(false, true, idx, delegate(AccountRecord target)
                 {
                     target.Label = newName;
                     if (string.Equals(target.SyncMode, "full_sync", StringComparison.OrdinalIgnoreCase) ||
@@ -646,7 +1053,8 @@ public class AccountManagerForm : Form
                         target.UpdatedAt = DateTime.UtcNow.ToString("o");
                         string st = target.SyncState ?? "";
                         if (!string.Equals(st, "purge_pending", StringComparison.OrdinalIgnoreCase) &&
-                            !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase))
+                            !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(st, "conflict", StringComparison.OrdinalIgnoreCase))
                         {
                             target.SyncState = "dirty_local";
                         }
@@ -708,13 +1116,12 @@ public class AccountManagerForm : Form
                 return true;
             }, out snap))
             {
+                CloudConfig.RecordLocalRemoval(accId);
                 if (newActive != null) VaultAndAuth.ActivateInIde(newActive);
                 if (remainingCount == 0)
                 {
-                    VaultAndAuth.WriteTextAtomic(incPath, "[Variables]\r\nAccCount=0\r\n", new UnicodeEncoding(false, true));
-                    QuotaPoller.WriteSnapshotJson(snap);
+                    QuotaPoller.SyncToRainmeter(snap, incPath);
                     ReloadList(-1);
-                    QuotaPoller.NotifySyncTimestampOnly();
                     return;
                 }
             }

@@ -77,6 +77,7 @@ local state = { theme = "obsidian" }
 local accs = {}
 local lastSyncTime = os.time() - 720
 local nextAutoPoll = os.time() + G.POLL_SEC
+local syncingUntil = 0
 
 local function persist(key, val)
     local stateFile = SKIN:GetVariable("@") .. "UserState.inc"
@@ -538,8 +539,32 @@ local function placeExpanded(a, y)
     return inner
 end
 
+local function updateFooterDot()
+    local status = tostring(SKIN:GetVariable("HubSyncStatus", "off")):lower()
+    local msg = tostring(SKIN:GetVariable("HubSyncMsg", ""))
+    local fillVar = "ColorTextMuted"
+    if status == "ok" then fillVar = "ColorAccentGreen"
+    elseif status == "warn" then fillVar = "ColorAccentAmber"
+    elseif status == "err" then fillVar = "ColorAccentRed"
+    end
+    setOpt("MeterFooterDot", "Shape", "Ellipse 0,0,2 | Fill Color #" .. fillVar .. "# | StrokeWidth 0")
+    local tip = (msg ~= "") and msg or ((status == "off") and "Local only (Cloud Sync disabled)" or ("Hub: " .. status))
+    setOpt("MeterFooterDot", "ToolTipText", tip)
+    setOpt("MeterFooterStatus", "ToolTipText", tip)
+end
+
 local function updateFooterText()
-    local diff = os.time() - lastSyncTime
+    local now = os.time()
+    if syncingUntil > 0 and now < syncingUntil then
+        setOpt("MeterFooterStatus", "Text", "Syncing...  /  Poll: 5m")
+        return
+    end
+    if syncingUntil > 0 and now >= syncingUntil then
+        syncingUntil = 0
+        setOpt("MeterFooterSyncBtn", "Text", "#DefaultSyncIcon#")
+        SKIN:Bang("!UpdateMeter", "MeterFooterSyncBtn")
+    end
+    local diff = now - lastSyncTime
     local str = ""
     if diff < 10 then str = "Synced just now"
     elseif diff < 60 then str = "Synced " .. diff .. "s ago"
@@ -564,6 +589,7 @@ local function getAccStateVar(accId, vaultIdx, suffix, defaultVal)
     if accId and accId ~= "" then
         local v = SKIN:GetVariable("AccId_" .. accId .. "_" .. suffix, "")
         if v ~= nil and v ~= "" then return tostring(v) end
+        return tostring(defaultVal)
     end
     return tostring(SKIN:GetVariable("Acc" .. tostring(vaultIdx) .. suffix, defaultVal))
 end
@@ -579,7 +605,8 @@ local function loadAccountsFromVars()
     for i = 1, count do
         local defName = (i == 1) and "Work" or ((i == 2) and "Personal Pro" or ("Account " .. i))
         local vVaultIdx = tonumber(SKIN:GetVariable("Acc" .. i .. "VaultIdx", tostring(i))) or i
-        local vAccId = sanitizeKey(SKIN:GetVariable("Acc" .. i .. "Id", ""))
+        local vRawAccId = tostring(SKIN:GetVariable("Acc" .. i .. "Id", ""))
+        local vAccId = sanitizeKey(vRawAccId)
         local defOpen = (i == 1) and "1" or "0"
         local defClaude = (i == 1) and "1" or "0"
         local vOpen = getAccStateVar(vAccId, vVaultIdx, "Open", defOpen)
@@ -590,6 +617,7 @@ local function loadAccountsFromVars()
 
         table.insert(accs, {
             id = i,
+            rawAccId = vRawAccId,
             accId = vAccId,
             vaultIdx = vVaultIdx,
             name = SKIN:GetVariable("Acc" .. i .. "Name", defName),
@@ -639,6 +667,7 @@ local function layout()
     setY("MeterFooterSyncBtn", footerY + 3)
     setY("MeterFooterSyncClickZone", footerY + 3)
 
+    updateFooterDot()
     updateFooterText()
 
     show("MeterFooterDivider")
@@ -679,8 +708,9 @@ local function runBridge(params)
 end
 
 local function launchBridgeGui(params)
-    local exe = SKIN:GetVariable("@") .. "AntigravityBridge.exe"
-    SKIN:Bang('["' .. exe .. '" ' .. params .. ']')
+    local exe = tostring(SKIN:GetVariable("@") .. "AntigravityBridge.exe"):gsub("%]", ""):gsub('"', "")
+    local safeParams = tostring(params or ""):gsub("%]", "")
+    SKIN:Bang('["' .. exe .. '" ' .. safeParams .. ']')
 end
 
 function Initialize()
@@ -696,8 +726,10 @@ end
 
 function Update()
     updateFooterText()
-    if #accs > 0 and os.time() >= nextAutoPoll then
+    local hubOn = (tostring(SKIN:GetVariable("HubSyncStatus", "off")):lower() ~= "off")
+    if (#accs > 0 or hubOn) and os.time() >= nextAutoPoll then
         nextAutoPoll = os.time() + G.POLL_SEC
+        syncingUntil = os.time() + 25
         SKIN:Bang("!CommandMeasure", "MeasureAutoSync", "Run")
     end
 end
@@ -705,18 +737,24 @@ end
 function OnBridgeSync()
     lastSyncTime = os.time()
     nextAutoPoll = os.time() + G.POLL_SEC
+    syncingUntil = 0
     setOpt("MeterFooterSyncBtn", "Text", "#DefaultSyncIcon#")
     loadAccountsFromVars()
+    updateFooterDot()
     layout()
 end
 
 local function bridgeTargetArg(idx)
     local a = accs[idx]
-    if a and a.accId and a.accId ~= "" then return "id:" .. a.accId end
+    if a and a.rawAccId and a.rawAccId ~= "" then
+        local safe = a.rawAccId:gsub('["%c%s]', "")
+        if safe ~= "" then return "id:" .. safe end
+    end
     return tostring((a and a.vaultIdx) or idx)
 end
 
 function ManageAccounts() launchBridgeGui("manage " .. state.theme) end
+function CloudSync() launchBridgeGui("cloud-sync " .. state.theme) end
 function AddAccount() launchBridgeGui("add " .. state.theme) end
 function RenameAccount(idx)
     launchBridgeGui("rename " .. bridgeTargetArg(idx) .. " " .. state.theme)
@@ -729,6 +767,7 @@ function ActivateAccount(idx)
 end
 
 function SyncNow()
+    syncingUntil = os.time() + 25
     setOpt("MeterFooterSyncBtn", "Text", "...")
     setOpt("MeterFooterStatus", "Text", "Syncing...  /  Poll: 5m")
     SKIN:Bang("!UpdateMeter", "MeterFooterSyncBtn")

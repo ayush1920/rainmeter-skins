@@ -31,10 +31,12 @@ public static class QuotaPoller
 
     public static void PollAll(List<AccountRecord> accounts)
     {
+        CloudConfig cfg = CloudConfig.Load();
         bool anyVisible = false;
         foreach (AccountRecord acc in accounts)
         {
             if (!acc.IsVisible) continue;
+            if (cfg.ShouldSkipLocalPoll(acc)) continue;
             anyVisible = true;
             VaultAndAuth.RefreshIfNeeded(acc);
             PollCloudCode(acc);
@@ -49,7 +51,7 @@ public static class QuotaPoller
         Dictionary<string, object> st = QueryLs(port, csrf, "/exa.language_server_pb.LanguageServerService/GetUserStatus", "{\"metadata\":{\"ideName\":\"antigravity\",\"extensionName\":\"antigravity\",\"locale\":\"en\"}}");
 
         AccountRecord target = MatchAccount(accounts, st);
-        if (target != null && target.IsVisible) ApplyLsData(target, sum, st);
+        if (target != null && target.IsVisible && !cfg.ShouldSkipLocalPoll(target)) ApplyLsData(target, sum, st);
     }
 
     private static AccountRecord MatchAccount(List<AccountRecord> accounts, Dictionary<string, object> st)
@@ -103,16 +105,18 @@ public static class QuotaPoller
         }
         catch (WebException wex)
         {
-            HttpWebResponse resp = wex.Response as HttpWebResponse;
-            if (resp != null)
+            using (HttpWebResponse resp = wex.Response as HttpWebResponse)
             {
-                status = resp.StatusCode;
-                try
+                if (resp != null)
                 {
-                    using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
-                        body = sr.ReadToEnd();
+                    status = resp.StatusCode;
+                    try
+                    {
+                        using (StreamReader sr = new StreamReader(resp.GetResponseStream()))
+                            body = sr.ReadToEnd();
+                    }
+                    catch { }
                 }
-                catch { }
             }
             return false;
         }
@@ -140,21 +144,24 @@ public static class QuotaPoller
                 {
                     Dictionary<string, object> meta = det["metadata"] as Dictionary<string, object>;
                     if (meta != null && meta.ContainsKey("validation_url") && string.IsNullOrEmpty(url))
-                        url = Convert.ToString(meta["validation_url"]);
+                    {
+                        string candidate = Convert.ToString(meta["validation_url"]);
+                        if (VaultAndAuth.IsValidHttpsUrl(candidate)) url = candidate;
+                    }
                 }
             }
         }
         catch { }
     }
 
-    public static void PollCloudCode(AccountRecord acc)
+    public static bool PollCloudCode(AccountRecord acc)
     {
         if (string.IsNullOrEmpty(acc.AccessToken))
         {
             acc.AuthFailed = true;
             acc.AuthError = "TOKEN_EXPIRED";
             acc.AuthErrorUrl = "";
-            return;
+            return false;
         }
 
         string proj = string.IsNullOrEmpty(acc.ProjectId) ? "rising-fact-p41fc" : acc.ProjectId;
@@ -173,7 +180,7 @@ public static class QuotaPoller
                 acc.AuthFailed = true;
                 acc.AuthError = "TOKEN_EXPIRED";
                 acc.AuthErrorUrl = "";
-                return;
+                return false;
             }
         }
 
@@ -188,10 +195,11 @@ public static class QuotaPoller
                     acc.AuthFailed = false;
                     acc.AuthError = "";
                     acc.AuthErrorUrl = "";
+                    return true;
                 }
             }
             catch { }
-            return;
+            return false;
         }
 
         if (status == HttpStatusCode.Forbidden)
@@ -217,10 +225,11 @@ public static class QuotaPoller
                                 acc.AuthFailed = false;
                                 acc.AuthError = "";
                                 acc.AuthErrorUrl = "";
+                                return true;
                             }
                         }
                         catch { }
-                        return;
+                        return false;
                     }
                     if (status == HttpStatusCode.Forbidden)
                         ParseApiError(body, out reason, out valUrl);
@@ -231,6 +240,7 @@ public static class QuotaPoller
             acc.AuthError = string.IsNullOrEmpty(reason) ? "FORBIDDEN" : reason;
             acc.AuthErrorUrl = valUrl ?? "";
         }
+        return false;
     }
 
     private static void ApplyLsData(AccountRecord acc, Dictionary<string, object> sum, Dictionary<string, object> st)
@@ -258,7 +268,7 @@ public static class QuotaPoller
                         Dictionary<string, object> b = bObj as Dictionary<string, object>;
                         if (b == null || !b.ContainsKey("remainingFraction")) continue;
                         double f = Convert.ToDouble(b["remainingFraction"], CultureInfo.InvariantCulture);
-                        string win = (b.ContainsKey("window") ? Convert.ToString(b["window"]) : Convert.ToString(b["displayName"])).ToLowerInvariant();
+                        string win = (b.ContainsKey("window") ? Convert.ToString(b["window"]) : (b.ContainsKey("displayName") ? Convert.ToString(b["displayName"]) : "")).ToLowerInvariant();
                         string rawReset = b.ContainsKey("resetTime") ? Convert.ToString(b["resetTime"]) : "";
                         string rst = FormatReset(rawReset);
                         bool wk = win.Contains("week") || win.Contains("wk") || win.Contains("7d");
@@ -334,14 +344,14 @@ public static class QuotaPoller
         try
         {
             HttpWebRequest r = (HttpWebRequest)WebRequest.Create("https://127.0.0.1:" + port + path);
-            r.Method = "POST"; r.ContentType = "application/json"; r.Timeout = 2000;
+            r.Method = "POST"; r.ContentType = "application/json"; r.Timeout = 2000; r.AllowAutoRedirect = false;
             r.Headers["Connect-Protocol-Version"] = "1"; r.Headers["X-Codeium-Csrf-Token"] = csrf;
             // Language Server uses a local self-signed certificate; allow only loopback 127.0.0.1
             r.ServerCertificateValidationCallback = delegate(object sender, System.Security.Cryptography.X509Certificates.X509Certificate cert, System.Security.Cryptography.X509Certificates.X509Chain chain, System.Net.Security.SslPolicyErrors errors)
             {
                 if (errors == System.Net.Security.SslPolicyErrors.None) return true;
                 HttpWebRequest req = sender as HttpWebRequest;
-                return req != null && req.RequestUri.IsLoopback && string.Equals(req.RequestUri.Host, "127.0.0.1", StringComparison.Ordinal);
+                return req != null && req.Address != null && req.Address.IsLoopback && string.Equals(req.Address.Host, "127.0.0.1", StringComparison.Ordinal);
             };
             byte[] b = Encoding.UTF8.GetBytes(body);
             using (Stream s = r.GetRequestStream()) s.Write(b, 0, b.Length);
@@ -355,24 +365,31 @@ public static class QuotaPoller
     private static List<int> GetPortsForPid(int pid)
     {
         List<int> list = new List<int>();
-        int sz = 0; GetExtendedTcpTable(IntPtr.Zero, ref sz, true, 2, 3, 0);
-        IntPtr ptr = Marshal.AllocHGlobal(sz);
-        try
+        int sz = 0;
+        GetExtendedTcpTable(IntPtr.Zero, ref sz, true, 2, 3, 0);
+        for (int attempt = 0; attempt < 3 && sz > 0; attempt++)
         {
-            if (GetExtendedTcpTable(ptr, ref sz, true, 2, 3, 0) == 0)
+            IntPtr ptr = Marshal.AllocHGlobal(sz);
+            try
             {
-                int count = Marshal.ReadInt32(ptr);
-                IntPtr rowPtr = (IntPtr)((long)ptr + 4);
-                int rowSz = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
-                for (int i = 0; i < count; i++)
+                uint res = GetExtendedTcpTable(ptr, ref sz, true, 2, 3, 0);
+                if (res == 122) continue; // ERROR_INSUFFICIENT_BUFFER
+                if (res == 0)
                 {
-                    MIB_TCPROW_OWNER_PID row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
-                    if ((int)row.pid == pid) list.Add((int)(((row.localPort & 0xFF) << 8) | ((row.localPort >> 8) & 0xFF)));
-                    rowPtr = (IntPtr)((long)rowPtr + rowSz);
+                    int count = Marshal.ReadInt32(ptr);
+                    IntPtr rowPtr = (IntPtr)((long)ptr + 4);
+                    int rowSz = Marshal.SizeOf(typeof(MIB_TCPROW_OWNER_PID));
+                    for (int i = 0; i < count; i++)
+                    {
+                        MIB_TCPROW_OWNER_PID row = (MIB_TCPROW_OWNER_PID)Marshal.PtrToStructure(rowPtr, typeof(MIB_TCPROW_OWNER_PID));
+                        if ((int)row.pid == pid) list.Add((int)(((row.localPort & 0xFF) << 8) | ((row.localPort >> 8) & 0xFF)));
+                        rowPtr = (IntPtr)((long)rowPtr + rowSz);
+                    }
                 }
+                break;
             }
+            finally { Marshal.FreeHGlobal(ptr); }
         }
-        finally { Marshal.FreeHGlobal(ptr); }
         return list;
     }
 
@@ -386,14 +403,43 @@ public static class QuotaPoller
         return string.Format("{0}h {1:D2}m", d.Hours, d.Minutes);
     }
 
+    public static string FormatResetPublic(string iso)
+    {
+        return FormatReset(iso);
+    }
+
+    public static List<AccountRecord> SortAccountsForDisplay(List<AccountRecord> accounts)
+    {
+        List<AccountRecord> copy = new List<AccountRecord>(accounts ?? new List<AccountRecord>());
+        CloudConfig cfg = CloudConfig.Load();
+        if (!cfg.SortByGemini) return copy;
+        copy.Sort(delegate(AccountRecord a, AccountRecord b)
+        {
+            double aw = a.HasGemini ? a.GWeekly : -1.0;
+            double bw = b.HasGemini ? b.GWeekly : -1.0;
+            if (Math.Abs(bw - aw) > 1e-6) return bw.CompareTo(aw);
+            double ah = a.HasGemini ? a.GFiveH : -1.0;
+            double bh = b.HasGemini ? b.GFiveH : -1.0;
+            if (Math.Abs(bh - ah) > 1e-6) return bh.CompareTo(ah);
+            int lblCmp = string.Compare(a.Label ?? "", b.Label ?? "", StringComparison.OrdinalIgnoreCase);
+            if (lblCmp != 0) return lblCmp;
+            return string.Compare(a.Id ?? "", b.Id ?? "", StringComparison.OrdinalIgnoreCase);
+        });
+        return copy;
+    }
+
     public static void SyncToRainmeter(List<AccountRecord> accounts, string incPath)
     {
-        List<AccountRecord> visibleAccounts = accounts.FindAll(delegate(AccountRecord a) { return a.IsVisible; });
+        CloudConfig cfg = CloudConfig.Load();
+        List<AccountRecord> sorted = SortAccountsForDisplay(accounts);
+        List<AccountRecord> visibleAccounts = sorted.FindAll(delegate(AccountRecord a) { return a.IsVisible; });
         StringBuilder sb = new StringBuilder("[Variables]\r\n");
         int count = visibleAccounts.Count;
         long now = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         sb.AppendLine("AccCount=" + count);
         sb.AppendLine("LastSyncEpoch=" + now);
+        WritePair(sb, "HubSyncStatus", cfg.Enabled ? (string.IsNullOrEmpty(cfg.LastHubStatus) ? "warn" : cfg.LastHubStatus) : "off");
+        WritePair(sb, "HubSyncMsg", cfg.LastHubMessage ?? "");
         SendVar("AccCount", count.ToString());
         SendVar("LastSyncEpoch", now.ToString());
 
@@ -408,7 +454,7 @@ public static class QuotaPoller
             WritePair(sb, "Acc" + n + "PollSource", a.PollSource ?? "");
             WritePair(sb, "Acc" + n + "Active", a.IsActive ? "1" : "0");
             WritePair(sb, "Acc" + n + "AuthFailed", a.AuthFailed ? "1" : "0");
-            WritePair(sb, "Acc" + n + "AuthError", a.AuthFailed ? (string.IsNullOrEmpty(a.AuthError) ? "TOKEN_EXPIRED" : a.AuthError) : "");
+            WritePair(sb, "Acc" + n + "AuthError", a.AuthFailed ? SanitizeAuthErrorCode(a.AuthError) : "");
             WritePair(sb, "Acc" + n + "HasGemini", a.HasGemini ? "1" : "0");
             WritePair(sb, "Acc" + n + "HasClaude", a.HasClaude ? "1" : "0");
             WritePair(sb, "Acc" + n + "GFiveH", a.GFiveH.ToString("0.00", CultureInfo.InvariantCulture));
@@ -423,11 +469,12 @@ public static class QuotaPoller
             WritePair(sb, "Acc" + n + "AWeekly", a.AWeekly.ToString("0.00", CultureInfo.InvariantCulture));
             WritePair(sb, "Acc" + n + "AWeeklyReset", a.AWeeklyReset);
         }
-        VaultAndAuth.WriteTextAtomic(incPath, sb.ToString(), new UnicodeEncoding(false, true));
+        bool wroteInc = VaultAndAuth.WriteTextAtomic(incPath, sb.ToString(), new UnicodeEncoding(false, true));
         WriteSnapshotJson(accounts);
 
         string metersPath = Path.Combine(Path.GetDirectoryName(incPath), "AccountsMeters.inc");
         bool metersChanged = EnsureAccountMeters(metersPath, Math.Max(count, 1));
+        if (!wroteInc) return;
         if (metersChanged)
         {
             SendBang("!Refresh \"" + SkinConfig + "\"");
@@ -502,8 +549,7 @@ public static class QuotaPoller
             sb.AppendFormat("[MeterAcc{0}AWeeklyBar]\r\nMeter=Shape\r\nMeterStyle=StyleBar\r\nX=18\r\n\r\n", i);
             sb.AppendFormat("[MeterAcc{0}Divider]\r\nMeter=Shape\r\nMeterStyle=StyleDivider\r\n\r\n", i);
         }
-        VaultAndAuth.WriteTextAtomic(metersPath, sb.ToString(), new UnicodeEncoding(false, true));
-        return true;
+        return VaultAndAuth.WriteTextAtomic(metersPath, sb.ToString(), new UnicodeEncoding(false, true));
     }
 
     // Writes a token-free display snapshot for thin clients (e.g. TrafficMonitor)
@@ -511,10 +557,11 @@ public static class QuotaPoller
     {
         try
         {
+            List<AccountRecord> sorted = SortAccountsForDisplay(accounts);
             List<Dictionary<string, object>> items = new List<Dictionary<string, object>>();
-            if (accounts != null)
+            if (sorted != null)
             {
-                foreach (AccountRecord a in accounts)
+                foreach (AccountRecord a in sorted)
                 {
                     if (a == null) continue;
                     Dictionary<string, object> o = new Dictionary<string, object>();
@@ -569,14 +616,44 @@ public static class QuotaPoller
         SendBang("!CommandMeasure MeasureScript \"OnBridgeSync()\" \"" + SkinConfig + "\"");
     }
 
+    private static string SanitizeAuthErrorCode(string err)
+    {
+        if (string.IsNullOrEmpty(err)) return "TOKEN_EXPIRED";
+        StringBuilder sb = new StringBuilder();
+        foreach (char c in err)
+        {
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_')
+                sb.Append(c);
+        }
+        string clean = sb.ToString();
+        return string.IsNullOrEmpty(clean) ? "TOKEN_EXPIRED" : clean;
+    }
+
+    private static string SanitizeRainmeterValue(string v)
+    {
+        if (string.IsNullOrEmpty(v)) return "";
+        StringBuilder sb = new StringBuilder(v.Length);
+        foreach (char c in v)
+        {
+            if (c == '\0' || c == '\r' || c == '"') continue;
+            if (c == '\n' || c == '\t') { sb.Append(' '); continue; }
+            if (c < 0x20) continue;
+            if (c == '#') continue;
+            if (c == '[') { sb.Append('('); continue; }
+            if (c == ']') { sb.Append(')'); continue; }
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
     private static void WritePair(StringBuilder sb, string k, string v)
     {
-        string clean = (v ?? "").Replace("\r", "").Replace("\n", " ").Replace("\"", "");
+        string clean = SanitizeRainmeterValue(v);
         sb.AppendLine(k + "=" + clean);
         SendVar(k, clean);
     }
 
-    private static void SendVar(string k, string v) { SendBang("!SetVariable " + k + " \"" + v + "\" \"" + SkinConfig + "\""); }
+    private static void SendVar(string k, string v) { SendBang("!SetVariable " + k + " \"" + SanitizeRainmeterValue(v) + "\" \"" + SkinConfig + "\""); }
 
     private static void SendBang(string bang)
     {

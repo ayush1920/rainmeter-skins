@@ -79,7 +79,7 @@ public class AccountRecord
         HasGemini = true; HasClaude = true;
         GFiveH = 1.0; GWeekly = 1.0; GFiveHReset = "--"; GWeeklyReset = "--";
         CFiveH = 1.0; CWeekly = 1.0; CFiveHReset = "--"; CWeeklyReset = "--";
-        ExtraFields = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
+        ExtraFields = new Dictionary<string, object>(StringComparer.Ordinal);
     }
 
     public AccountRecord Clone()
@@ -172,8 +172,70 @@ public static class VaultAndAuth
     {
         get
         {
+            string envLocal = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            if (!string.IsNullOrEmpty(envLocal) && Directory.Exists(envLocal))
+            {
+                return Path.Combine(envLocal, "AntigravityQuota");
+            }
             return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "AntigravityQuota");
         }
+    }
+
+    public static bool IsValidHttpsUrl(string url)
+    {
+        if (string.IsNullOrEmpty(url)) return false;
+        Uri uri;
+        return Uri.TryCreate(url.Trim(), UriKind.Absolute, out uri)
+            && string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase);
+    }
+
+    public static string GetExtraStr(AccountRecord a, string key, string defVal)
+    {
+        if (a == null || a.ExtraFields == null) return defVal;
+        object v;
+        if (!TryGetIgnoreCase(a.ExtraFields, key, out v) || v == null) return defVal;
+        return Convert.ToString(v, CultureInfo.InvariantCulture);
+    }
+
+    public static void SetExtraStr(AccountRecord a, string key, string val)
+    {
+        if (a == null) return;
+        if (a.ExtraFields == null) a.ExtraFields = new Dictionary<string, object>(StringComparer.Ordinal);
+        if (string.IsNullOrEmpty(val)) a.ExtraFields.Remove(key);
+        else a.ExtraFields[key] = val;
+    }
+
+    public static long GetExtraLong(AccountRecord a, string key, long defVal)
+    {
+        if (a == null || a.ExtraFields == null) return defVal;
+        object v;
+        if (!TryGetIgnoreCase(a.ExtraFields, key, out v) || v == null) return defVal;
+        try { return Convert.ToInt64(v, CultureInfo.InvariantCulture); }
+        catch { return defVal; }
+    }
+
+    public static void SetExtraLong(AccountRecord a, string key, long val)
+    {
+        if (a == null) return;
+        if (a.ExtraFields == null) a.ExtraFields = new Dictionary<string, object>(StringComparer.Ordinal);
+        a.ExtraFields[key] = val;
+    }
+
+    public static bool GetExtraBool(AccountRecord a, string key, bool defVal)
+    {
+        if (a == null || a.ExtraFields == null) return defVal;
+        object v;
+        if (!TryGetIgnoreCase(a.ExtraFields, key, out v) || v == null) return defVal;
+        if (v is bool) return (bool)v;
+        bool b;
+        return bool.TryParse(Convert.ToString(v, CultureInfo.InvariantCulture), out b) ? b : defVal;
+    }
+
+    public static void SetExtraBool(AccountRecord a, string key, bool val)
+    {
+        if (a == null) return;
+        if (a.ExtraFields == null) a.ExtraFields = new Dictionary<string, object>(StringComparer.Ordinal);
+        a.ExtraFields[key] = val;
     }
 
     private static string VaultPath
@@ -191,14 +253,21 @@ public static class VaultAndAuth
         {
             string dir = Path.GetDirectoryName(path);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            tmp = path + ".tmp." + Process.GetCurrentProcess().Id + "." + Thread.CurrentThread.ManagedThreadId;
+            tmp = path + ".tmp." + Process.GetCurrentProcess().Id + "." + Thread.CurrentThread.ManagedThreadId + "." + Guid.NewGuid().ToString("N").Substring(0, 6);
             File.WriteAllBytes(tmp, bytes);
-            if (!MoveFileEx(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+
+            for (int attempt = 0; attempt < 4; attempt++)
             {
-                if (File.Exists(path)) File.Delete(path);
-                File.Move(tmp, path);
+                if (MoveFileEx(tmp, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                    return true;
+                int err = Marshal.GetLastWin32Error();
+                if (err != 32 && err != 5) // ERROR_SHARING_VIOLATION / ERROR_ACCESS_DENIED
+                    break;
+                Thread.Sleep(50 * (attempt + 1));
             }
-            return true;
+            // Never delete the destination before moving — preserve existing file on failure.
+            if (tmp != null) { try { if (File.Exists(tmp)) File.Delete(tmp); } catch { } }
+            return false;
         }
         catch
         {
@@ -441,9 +510,10 @@ public static class VaultAndAuth
         }
     }
 
-    public static List<AccountRecord> LoadVault()
+    public static bool TryLoadVault(out List<AccountRecord> accounts)
     {
-        if (!File.Exists(VaultPath)) return new List<AccountRecord>();
+        accounts = new List<AccountRecord>();
+        if (!File.Exists(VaultPath)) return true;
         try
         {
             using (Mutex mutex = new Mutex(false, VaultMutexName))
@@ -453,9 +523,10 @@ public static class VaultAndAuth
                 {
                     try { locked = mutex.WaitOne(2500); }
                     catch (AbandonedMutexException) { locked = true; }
-                    if (!locked) return new List<AccountRecord>();
+                    if (!locked) return false;
                     bool readOk;
-                    return LoadVaultUnlocked(out readOk);
+                    accounts = LoadVaultUnlocked(out readOk);
+                    return readOk;
                 }
                 finally
                 {
@@ -463,7 +534,14 @@ public static class VaultAndAuth
                 }
             }
         }
-        catch { return new List<AccountRecord>(); }
+        catch { return false; }
+    }
+
+    public static List<AccountRecord> LoadVault()
+    {
+        List<AccountRecord> accounts;
+        TryLoadVault(out accounts);
+        return accounts;
     }
 
     public static bool UpdateVault(Func<List<AccountRecord>, bool> mutator, out List<AccountRecord> snapshot)
@@ -500,8 +578,13 @@ public static class VaultAndAuth
                     {
                         saved = SaveVaultUnlocked(list);
                     }
+                    if (!saved)
+                    {
+                        snapshot = new List<AccountRecord>();
+                        return false;
+                    }
                     snapshot = CloneList(list);
-                    return saved && changed;
+                    return changed;
                 }
                 finally
                 {
@@ -588,7 +671,8 @@ public static class VaultAndAuth
         }
         string st = acc.SyncState ?? "";
         if (!string.Equals(st, "purge_pending", StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase))
+            !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(st, "conflict", StringComparison.OrdinalIgnoreCase))
         {
             acc.SyncState = "dirty_local";
         }
@@ -596,6 +680,7 @@ public static class VaultAndAuth
 
     public static bool ApplyPollResults(List<AccountRecord> polled, List<AccountRecord> beforePoll, out List<AccountRecord> merged)
     {
+        List<AccountRecord> activeToActivate = new List<AccountRecord>();
         List<AccountRecord> snap;
         bool saved = UpdateVault(delegate(List<AccountRecord> latest)
         {
@@ -620,56 +705,92 @@ public static class VaultAndAuth
                 bool tokenUnchangedSincePoll = (orig == null) ||
                     ((target.AuthGen == orig.AuthGen) &&
                      string.Equals(target.TokenUpdatedAt ?? "", orig.TokenUpdatedAt ?? "", StringComparison.Ordinal) &&
-                     string.Equals(target.RefreshToken ?? "", orig.RefreshToken ?? "", StringComparison.Ordinal));
+                     string.Equals(target.RefreshToken ?? "", orig.RefreshToken ?? "", StringComparison.Ordinal) &&
+                     string.Equals(target.AccessToken ?? "", orig.AccessToken ?? "", StringComparison.Ordinal) &&
+                     target.ExpiresAt == orig.ExpiresAt);
 
-                // Only apply refreshed tokens if the vault wasn't re-authenticated or rotated mid-poll
-                if (tokenUnchangedSincePoll &&
-                    (p.ExpiresAt > target.ExpiresAt ||
-                     !string.Equals(p.RefreshToken ?? "", target.RefreshToken ?? "", StringComparison.Ordinal) ||
-                     !string.Equals(p.AccessToken ?? "", target.AccessToken ?? "", StringComparison.Ordinal)))
+                if (!tokenUnchangedSincePoll) continue;
+
+                bool tokenUpdated = false;
+                if (p.ExpiresAt > target.ExpiresAt ||
+                    (p.AuthGen.HasValue && (!target.AuthGen.HasValue || p.AuthGen.Value > target.AuthGen.Value)) ||
+                    !string.Equals(p.RefreshToken ?? "", target.RefreshToken ?? "", StringComparison.Ordinal) ||
+                    (!string.Equals(p.AccessToken ?? "", target.AccessToken ?? "", StringComparison.Ordinal) && p.ExpiresAt >= target.ExpiresAt))
                 {
                     if (!string.IsNullOrEmpty(p.AccessToken)) target.AccessToken = p.AccessToken;
                     if (!string.IsNullOrEmpty(p.RefreshToken)) target.RefreshToken = p.RefreshToken;
                     if (!string.IsNullOrEmpty(p.IdToken)) target.IdToken = p.IdToken;
                     if (p.ExpiresAt > 0) target.ExpiresAt = p.ExpiresAt;
-                    if (!string.IsNullOrEmpty(p.RawBlob)) target.RawBlob = p.RawBlob;
+                    target.RawBlob = BuildBlob(target);
                     if (!string.IsNullOrEmpty(p.RefreshOrigin)) target.RefreshOrigin = p.RefreshOrigin;
                     if (!string.IsNullOrEmpty(p.TokenUpdatedAt)) target.TokenUpdatedAt = p.TokenUpdatedAt;
                     if (!string.IsNullOrEmpty(p.UpdatedAt)) target.UpdatedAt = p.UpdatedAt;
-                    if (!string.IsNullOrEmpty(p.SyncState)) target.SyncState = p.SyncState;
+                    string curState = (target.SyncState ?? "").ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(p.SyncState) &&
+                        curState != "purge_pending" &&
+                        curState != "detached_remote_deleted" &&
+                        curState != "conflict")
+                    {
+                        target.SyncState = p.SyncState;
+                    }
+                    tokenUpdated = true;
                     changed = true;
+                    if (target.IsActive) activeToActivate.Add(target.Clone());
                 }
 
-                if (!string.IsNullOrEmpty(p.ProjectId)) target.ProjectId = p.ProjectId;
-                target.AuthFailed = p.AuthFailed;
-                target.AuthError = p.AuthError ?? "";
-                target.AuthErrorUrl = p.AuthErrorUrl ?? "";
-                target.HasGemini = p.HasGemini;
-                target.HasClaude = p.HasClaude;
-                target.HasArgon = p.HasArgon;
-                target.GFiveH = p.GFiveH;
-                target.GWeekly = p.GWeekly;
-                target.GFiveHReset = p.GFiveHReset;
-                target.GWeeklyReset = p.GWeeklyReset;
-                target.GFiveHResetAt = p.GFiveHResetAt;
-                target.GWeeklyResetAt = p.GWeeklyResetAt;
-                target.CFiveH = p.CFiveH;
-                target.CWeekly = p.CWeekly;
-                target.CFiveHReset = p.CFiveHReset;
-                target.CWeeklyReset = p.CWeeklyReset;
-                target.CFiveHResetAt = p.CFiveHResetAt;
-                target.CWeeklyResetAt = p.CWeeklyResetAt;
-                target.AWeekly = p.AWeekly;
-                target.AWeeklyReset = p.AWeeklyReset;
-                target.AWeeklyResetAt = p.AWeeklyResetAt;
-                if (!string.IsNullOrEmpty(p.QuotaUpdatedAt)) target.QuotaUpdatedAt = p.QuotaUpdatedAt;
-                if (!string.IsNullOrEmpty(p.LastPolledBy)) target.LastPolledBy = p.LastPolledBy;
-                changed = true;
+                bool quotaChanged = !string.IsNullOrEmpty(p.QuotaUpdatedAt) &&
+                    !string.Equals(p.QuotaUpdatedAt, target.QuotaUpdatedAt ?? "", StringComparison.Ordinal);
+                bool authChanged = (target.AuthFailed != p.AuthFailed) ||
+                    !string.Equals(target.AuthError ?? "", p.AuthError ?? "", StringComparison.Ordinal) ||
+                    !string.Equals(target.AuthErrorUrl ?? "", p.AuthErrorUrl ?? "", StringComparison.Ordinal);
+                bool projChanged = !string.IsNullOrEmpty(p.ProjectId) &&
+                    !string.Equals(p.ProjectId, target.ProjectId ?? "", StringComparison.Ordinal);
+
+                if (projChanged) { target.ProjectId = p.ProjectId; changed = true; }
+                if (authChanged)
+                {
+                    target.AuthFailed = p.AuthFailed;
+                    target.AuthError = p.AuthError ?? "";
+                    target.AuthErrorUrl = IsValidHttpsUrl(p.AuthErrorUrl) ? p.AuthErrorUrl : "";
+                    changed = true;
+                }
+                if (quotaChanged)
+                {
+                    target.HasGemini = p.HasGemini;
+                    target.HasClaude = p.HasClaude;
+                    target.HasArgon = p.HasArgon;
+                    target.GFiveH = p.GFiveH;
+                    target.GWeekly = p.GWeekly;
+                    target.GFiveHReset = p.GFiveHReset;
+                    target.GWeeklyReset = p.GWeeklyReset;
+                    target.GFiveHResetAt = p.GFiveHResetAt;
+                    target.GWeeklyResetAt = p.GWeeklyResetAt;
+                    target.CFiveH = p.CFiveH;
+                    target.CWeekly = p.CWeekly;
+                    target.CFiveHReset = p.CFiveHReset;
+                    target.CWeeklyReset = p.CWeeklyReset;
+                    target.CFiveHResetAt = p.CFiveHResetAt;
+                    target.CWeeklyResetAt = p.CWeeklyResetAt;
+                    target.AWeekly = p.AWeekly;
+                    target.AWeeklyReset = p.AWeeklyReset;
+                    target.AWeeklyResetAt = p.AWeeklyResetAt;
+                    target.QuotaUpdatedAt = p.QuotaUpdatedAt;
+                    if (!string.IsNullOrEmpty(p.LastPolledBy)) target.LastPolledBy = p.LastPolledBy;
+                    changed = true;
+                }
+                if (tokenUpdated && !quotaChanged && !string.IsNullOrEmpty(p.LastPolledBy))
+                {
+                    target.LastPolledBy = p.LastPolledBy;
+                }
             }
             return changed;
         }, out snap);
         merged = snap;
-        if (saved) SyncToMultiGravity(merged);
+        if (saved)
+        {
+            foreach (AccountRecord a in activeToActivate) ActivateInIde(a);
+            SyncToMultiGravity(merged);
+        }
         return saved;
     }
 
@@ -709,34 +830,54 @@ public static class VaultAndAuth
                 if (string.IsNullOrEmpty(a.RawBlob) || string.IsNullOrEmpty(a.Email)) continue;
 
                 string targetProfilePath = null;
+                long existingExp = 0;
 
+                // 1. Exact parsed email match inside token JSON (preferred)
                 foreach (string d in subdirs)
                 {
-                    string dname = Path.GetFileName(d);
-                    if (string.Equals(dname, a.Label, StringComparison.OrdinalIgnoreCase) ||
-                        string.Equals(dname, a.Email, StringComparison.OrdinalIgnoreCase))
+                    string tf = Path.Combine(d, "home", ".gemini", "jetski-standalone-oauth-token");
+                    if (!File.Exists(tf)) continue;
+                    string tokEmail;
+                    long tokExp;
+                    if (ReadTokenFileMeta(tf, out tokEmail, out tokExp) &&
+                        !string.IsNullOrEmpty(tokEmail) &&
+                        string.Equals(tokEmail, a.Email, StringComparison.OrdinalIgnoreCase))
                     {
                         targetProfilePath = d;
+                        existingExp = tokExp;
                         break;
-                    }
-
-                    string tf = Path.Combine(d, "home", ".gemini", "jetski-standalone-oauth-token");
-                    if (File.Exists(tf))
-                    {
-                        try
-                        {
-                            string raw = File.ReadAllText(tf);
-                            if (raw.IndexOf(a.Email, StringComparison.OrdinalIgnoreCase) >= 0)
-                            {
-                                targetProfilePath = d;
-                                break;
-                            }
-                        }
-                        catch { }
                     }
                 }
 
-                if (targetProfilePath != null)
+                // 2. Fallback to label/email folder name only when it does not belong to a different email
+                if (targetProfilePath == null)
+                {
+                    foreach (string d in subdirs)
+                    {
+                        string dname = Path.GetFileName(d);
+                        if (!string.Equals(dname, a.Label, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(dname, a.Email, StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        string tf = Path.Combine(d, "home", ".gemini", "jetski-standalone-oauth-token");
+                        if (File.Exists(tf))
+                        {
+                            string tokEmail;
+                            long tokExp;
+                            if (ReadTokenFileMeta(tf, out tokEmail, out tokExp))
+                            {
+                                if (!string.IsNullOrEmpty(tokEmail) &&
+                                    !string.Equals(tokEmail, a.Email, StringComparison.OrdinalIgnoreCase))
+                                    continue;
+                                existingExp = tokExp;
+                            }
+                        }
+                        targetProfilePath = d;
+                        break;
+                    }
+                }
+
+                if (targetProfilePath != null && (existingExp == 0 || a.ExpiresAt > existingExp + 60))
                 {
                     string tokenFile = Path.Combine(targetProfilePath, "home", ".gemini", "jetski-standalone-oauth-token");
                     WriteTextAtomic(tokenFile, a.RawBlob, new UTF8Encoding(false));
@@ -744,6 +885,30 @@ public static class VaultAndAuth
             }
         }
         catch { }
+    }
+
+    private static bool ReadTokenFileMeta(string tokenFile, out string email, out long expiresAt)
+    {
+        email = "";
+        expiresAt = 0;
+        try
+        {
+            Dictionary<string, object> d = Json.Deserialize<Dictionary<string, object>>(File.ReadAllText(tokenFile, Encoding.UTF8));
+            if (d == null) return false;
+            if (d.ContainsKey("id_token_email") && d["id_token_email"] != null)
+                email = Convert.ToString(d["id_token_email"]).Trim();
+            if (string.IsNullOrEmpty(email) && d.ContainsKey("id_token") && d["id_token"] != null)
+                email = ExtractEmail(Convert.ToString(d["id_token"]), "") ?? "";
+            Dictionary<string, object> inner = d.ContainsKey("token") ? d["token"] as Dictionary<string, object> : null;
+            if (inner != null && inner.ContainsKey("expiry") && inner["expiry"] != null)
+            {
+                DateTimeOffset dto;
+                if (DateTimeOffset.TryParse(Convert.ToString(inner["expiry"]), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out dto))
+                    expiresAt = dto.ToUnixTimeSeconds();
+            }
+            return true;
+        }
+        catch { return false; }
     }
 
     public static AccountRecord LoginInBrowser(string customLabel)
@@ -794,40 +959,63 @@ public static class VaultAndAuth
                 using (TcpClient c = srv.AcceptTcpClient())
                 using (NetworkStream s = c.GetStream())
                 {
-                    byte[] buf = new byte[4096];
-                    int n = s.Read(buf, 0, buf.Length);
-                    string req = Encoding.UTF8.GetString(buf, 0, n);
+                    c.ReceiveTimeout = 5000;
+                    s.ReadTimeout = 5000;
+                    byte[] buf = new byte[8192];
+                    int total = 0;
+                    string req = "";
+                    try
+                    {
+                        while (total < buf.Length)
+                        {
+                            int n = s.Read(buf, total, buf.Length - total);
+                            if (n <= 0) break;
+                            total += n;
+                            req = Encoding.UTF8.GetString(buf, 0, total);
+                            if (req.IndexOf("\r\n\r\n", StringComparison.Ordinal) >= 0) break;
+                        }
+                    }
+                    catch { continue; }
                     Match m = Regex.Match(req, @"GET\s+/oauth-callback\?([^\s]+)\s+HTTP", RegexOptions.IgnoreCase);
                     if (m.Success)
                     {
-                        foreach (string kv in m.Groups[1].Value.Split('&'))
+                        string qCode = null, qState = null, qErr = null;
+                        bool parseErr = false;
+                        try
                         {
-                            string[] p = kv.Split(new char[] { '=' }, 2);
-                            if (p.Length != 2) continue;
-                            string k = p[0];
-                            string v = Uri.UnescapeDataString(p[1]);
-                            if (k == "code") code = v;
-                            else if (k == "state") returnedState = v;
-                            else if (k == "error") oauthError = v;
+                            foreach (string kv in m.Groups[1].Value.Split('&'))
+                            {
+                                string[] p = kv.Split(new char[] { '=' }, 2);
+                                if (p.Length != 2) continue;
+                                string k = p[0];
+                                string v = Uri.UnescapeDataString(p[1]);
+                                if (k == "code") qCode = v;
+                                else if (k == "state") qState = v;
+                                else if (k == "error") qErr = v;
+                            }
                         }
-                        bool stateOk = string.Equals(returnedState, expectedState, StringComparison.Ordinal);
-                        bool okResp = string.IsNullOrEmpty(oauthError) && !string.IsNullOrEmpty(code) && stateOk;
+                        catch (UriFormatException) { parseErr = true; }
+
+                        bool stateOk = !parseErr && string.Equals(qState, expectedState, StringComparison.Ordinal);
+                        bool okResp = stateOk && string.IsNullOrEmpty(qErr) && !string.IsNullOrEmpty(qCode);
                         string statusLine = okResp ? "HTTP/1.1 200 OK" : "HTTP/1.1 400 Bad Request";
                         string htmlText = okResp
-                            ? "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Antigravity Linked</title></head><body style='background:#0d1117;color:#3fb950;font-family:Segoe UI,sans-serif;text-align:center;padding-top:15%'><h2>&#10003; Antigravity Account Linked</h2><p style='color:#8b949e;font-size:15px'>You can close this browser tab and return to Rainmeter.</p></body></html>"
-                            : "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Antigravity Sign-In Failed</title></head><body style='background:#0d1117;color:#f87171;font-family:Segoe UI,sans-serif;text-align:center;padding-top:15%'><h2>&#10007; Sign-In Validation Failed</h2><p style='color:#8b949e;font-size:15px'>Please close this tab and retry sign-in from Rainmeter.</p></body></html>";
+                            ? "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Antigravity Linked</title></head><body style='background:#0b0c0f;color:#4ade80;font-family:Segoe UI,sans-serif;text-align:center;padding-top:15%'><h2>&#10003; Antigravity Account Linked</h2><p style='color:#abaab1;font-size:15px'>You can close this browser tab and return to Rainmeter.</p></body></html>"
+                            : "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Antigravity Sign-In Failed</title></head><body style='background:#0b0c0f;color:#f87171;font-family:Segoe UI,sans-serif;text-align:center;padding-top:15%'><h2>&#10007; Ignored Invalid Callback</h2><p style='color:#abaab1;font-size:15px'>Please complete sign-in in the original browser tab.</p></body></html>";
                         byte[] html = Encoding.UTF8.GetBytes(htmlText);
                         byte[] hdr = Encoding.ASCII.GetBytes(statusLine + "\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: " + html.Length + "\r\nConnection: close\r\n\r\n");
                         s.Write(hdr, 0, hdr.Length);
                         s.Write(html, 0, html.Length);
                         s.Flush();
-                        Thread.Sleep(200);
-                        if (!stateOk)
+                        Thread.Sleep(150);
+                        if (stateOk)
                         {
-                            code = null;
-                            oauthError = "STATE_MISMATCH";
+                            code = qCode;
+                            returnedState = qState;
+                            oauthError = qErr;
+                            break;
                         }
-                        break;
+                        // Stale/malformed callback: keep listening until deadline
                     }
                     else
                     {
@@ -932,7 +1120,6 @@ public static class VaultAndAuth
             acc.AuthError = "";
             acc.AuthErrorUrl = "";
             ApplySyncTokenMetadata(acc, false);
-            if (acc.IsActive) ActivateInIde(acc);
             return true;
         }
         else
@@ -949,14 +1136,16 @@ public static class VaultAndAuth
         return RefreshIfNeeded(acc, true);
     }
 
-    private static string BuildBlob(AccountRecord a)
+    public static string BuildBlob(AccountRecord a)
     {
         string exp = DateTimeOffset.FromUnixTimeSeconds(a.ExpiresAt).UtcDateTime.ToString("yyyy-MM-ddTHH:mm:ss+00:00");
-        return Json.Serialize(new Dictionary<string, object> {
-            { "token", new Dictionary<string, object> { { "access_token", a.AccessToken }, { "token_type", "Bearer" }, { "refresh_token", a.RefreshToken }, { "expiry", exp } } },
+        Dictionary<string, object> root = new Dictionary<string, object> {
+            { "token", new Dictionary<string, object> { { "access_token", a.AccessToken ?? "" }, { "token_type", "Bearer" }, { "refresh_token", a.RefreshToken ?? "" }, { "expiry", exp } } },
             { "auth_method", "consumer" },
             { "id_token", a.IdToken ?? "" }
-        });
+        };
+        if (!string.IsNullOrEmpty(a.Email)) root["id_token_email"] = a.Email;
+        return Json.Serialize(root);
     }
 
     private static string ExtractEmail(string idToken, string accessToken)

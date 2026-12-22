@@ -15,6 +15,7 @@ public class AccountDialog : Form
     public AccountDialog(string mode, string arg, string theme)
     {
         bool isRemove = (mode == "remove");
+        bool isAlias = (mode == "alias");
         bool isFrost = (theme ?? "").ToLowerInvariant() == "frost";
 
         Color bgColor     = isFrost ? Color.FromArgb(246, 248, 251) : Color.FromArgb(10, 13, 22);
@@ -25,7 +26,7 @@ public class AccountDialog : Form
         Color accentGreen = isFrost ? Color.FromArgb(5, 150, 105)   : Color.FromArgb(16, 185, 129);
         Color accentRed   = isFrost ? Color.FromArgb(220, 38, 38)   : Color.FromArgb(239, 68, 68);
 
-        Text = mode == "add" ? "Link Google Account" : (isRemove ? "Remove Account" : "Rename Account");
+        Text = mode == "add" ? "Link Google Account" : (isRemove ? "Remove Account" : (isAlias ? "Set Account Alias" : "Rename Account"));
         FormBorderStyle = FormBorderStyle.FixedDialog;
         StartPosition = FormStartPosition.CenterScreen;
         MaximizeBox = false;
@@ -42,7 +43,7 @@ public class AccountDialog : Form
         prompt.ForeColor = subColor;
         prompt.Text = mode == "add"
             ? "Enter a profile name (e.g. Work, Personal Pro).\nBrowser will open for Google Sign-In:"
-            : (isRemove ? "Remove account '" + arg + "' from Rainmeter?" : "Enter new name for '" + arg + "':");
+            : (isRemove ? "Remove account '" + arg + "' from Rainmeter?" : (isAlias ? "Set optional public alias shown on Hub (blank to clear):" : "Enter new name for '" + arg + "':"));
         Controls.Add(prompt);
 
         if (!isRemove)
@@ -53,7 +54,7 @@ public class AccountDialog : Form
             inputBox.BackColor = inputBg;
             inputBox.ForeColor = fgColor;
             inputBox.BorderStyle = BorderStyle.FixedSingle;
-            inputBox.Text = mode == "rename" ? arg : (string.IsNullOrEmpty(arg) ? "Work" : arg);
+            inputBox.Text = (mode == "rename" || isAlias) ? arg : (string.IsNullOrEmpty(arg) ? "Work" : arg);
             Controls.Add(inputBox);
             ActiveControl = inputBox;
         }

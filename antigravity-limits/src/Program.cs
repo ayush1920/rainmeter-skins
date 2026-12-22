@@ -18,12 +18,9 @@ public static class Program
     {
         try
         {
-            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072 | (SecurityProtocolType)12288; // TLS 1.2 & 1.3
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2 (.NET 4.6+, avoids Schannel TLS 1.3 quirks on older Windows)
         }
-        catch
-        {
-            try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
-        }
+        catch { }
 
         try { SetProcessDPIAware(); } catch { }
         Application.EnableVisualStyles();
@@ -31,19 +28,37 @@ public static class Program
 
         string cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "sync";
         string targetArg = args.Length > 1 ? args[1] : "";
-        string theme = ((cmd == "add" || cmd == "manage") && args.Length > 1) ? args[1] : ((args.Length > 2) ? args[2] : "obsidian");
+        string theme = ((cmd == "add" || cmd == "manage" || cmd == "cloud-sync") && args.Length > 1) ? args[1] : ((args.Length > 2) ? args[2] : "obsidian");
         string incPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "LiveQuota.inc");
 
-        List<AccountRecord> accounts = VaultAndAuth.LoadVault();
-        int targetIdx = VaultAndAuth.FindAccountIndex(accounts, null, targetArg);
+        if (cmd == "cloud-sync")
+        {
+            using (CloudSyncDialog dlg = new CloudSyncDialog(theme))
+            {
+                if (dlg.ShowDialog() == DialogResult.OK)
+                {
+                    if (dlg.SyncNowRequested)
+                    {
+                        HubSyncClient.SyncCycle(incPath, false);
+                    }
+                    else
+                    {
+                        List<AccountRecord> latest;
+                        if (VaultAndAuth.TryLoadVault(out latest))
+                            QuotaPoller.SyncToRainmeter(latest, incPath);
+                    }
+                }
+            }
+            return;
+        }
 
         if (cmd == "manage")
         {
+            Mutex m = new Mutex(false, "AntigravityRainmeterManagerMutex");
             bool isNew = false;
-            Mutex m = null;
-            try { m = new Mutex(true, "AntigravityRainmeterManagerMutex", out isNew); }
+            try { isNew = m.WaitOne(0); }
             catch (AbandonedMutexException) { isNew = true; }
-            if (!isNew) return;
+            if (!isNew) { m.Close(); return; }
             try
             {
                 using (AccountManagerForm mgr = new AccountManagerForm(theme, incPath))
@@ -53,24 +68,37 @@ public static class Program
             }
             finally
             {
-                if (m != null) { try { m.ReleaseMutex(); } catch { } m.Close(); }
+                try { m.ReleaseMutex(); } catch { }
+                m.Close();
             }
+            return;
         }
-        else if (cmd == "add")
+
+        List<AccountRecord> accounts;
+        bool vaultReadOk = VaultAndAuth.TryLoadVault(out accounts);
+        if (!vaultReadOk)
         {
+            // F-12: never overwrite LiveQuota.inc or snapshot.json when vault read/lock fails
+            return;
+        }
+
+        int targetIdx = VaultAndAuth.FindAccountIndex(accounts, null, targetArg);
+        if ((cmd == "rename" || cmd == "remove" || cmd == "activate") && targetArg.StartsWith("id:", StringComparison.OrdinalIgnoreCase) && targetIdx < 0)
+        {
+            // F-66: do not fall through to sync when an explicit id: target cannot be resolved
+            return;
+        }
+
+        if (cmd == "add")
+        {
+            Mutex m = new Mutex(false, "AntigravityRainmeterAuthMutex");
             bool isNew = false;
-            Mutex m = null;
-            try
-            {
-                m = new Mutex(true, "AntigravityRainmeterAuthMutex", out isNew);
-            }
-            catch (AbandonedMutexException)
-            {
-                isNew = true;
-            }
+            try { isNew = m.WaitOne(0); }
+            catch (AbandonedMutexException) { isNew = true; }
 
             if (!isNew)
             {
+                m.Close();
                 MessageBox.Show("An account addition process is already running.", "Antigravity Quota", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 return;
             }
@@ -99,8 +127,8 @@ public static class Program
                         if (!string.IsNullOrEmpty(created.RefreshToken)) target.RefreshToken = created.RefreshToken;
                         if (!string.IsNullOrEmpty(created.IdToken)) target.IdToken = created.IdToken;
                         target.ExpiresAt = created.ExpiresAt;
-                        target.RawBlob = created.RawBlob;
                         target.ProjectId = created.ProjectId;
+                        target.RawBlob = VaultAndAuth.BuildBlob(target);
                         target.AuthFailed = false;
                         target.AuthError = "";
                         target.AuthErrorUrl = "";
@@ -118,25 +146,24 @@ public static class Program
                     return true;
                 }, out snap);
 
-                if (saved)
-                {
-                    if (toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
-                    VaultAndAuth.SyncToMultiGravity(snap);
-                }
+                if (!saved) return;
+
+                if (toActivate != null) VaultAndAuth.ActivateInIde(toActivate);
+                VaultAndAuth.SyncToMultiGravity(snap);
 
                 List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
                 QuotaPoller.PollAll(snap);
                 List<AccountRecord> merged;
-                VaultAndAuth.ApplyPollResults(snap, beforePoll, out merged);
-                QuotaPoller.SyncToRainmeter(merged, incPath);
+                if (!VaultAndAuth.ApplyPollResults(snap, beforePoll, out merged)) return;
+                if (CloudConfig.Load().IsActive())
+                    HubSyncClient.SyncCycle(incPath, false);
+                else
+                    QuotaPoller.SyncToRainmeter(merged, incPath);
             }
             finally
             {
-                if (m != null)
-                {
-                    try { m.ReleaseMutex(); } catch { }
-                    m.Close();
-                }
+                try { m.ReleaseMutex(); } catch { }
+                m.Close();
             }
         }
         else if (cmd == "rename" && targetIdx >= 0 && targetIdx < accounts.Count)
@@ -164,7 +191,8 @@ public static class Program
                                 latest[i].UpdatedAt = DateTime.UtcNow.ToString("o");
                                 string st = latest[i].SyncState ?? "";
                                 if (!string.Equals(st, "purge_pending", StringComparison.OrdinalIgnoreCase) &&
-                                    !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase))
+                                    !string.Equals(st, "detached_remote_deleted", StringComparison.OrdinalIgnoreCase) &&
+                                    !string.Equals(st, "conflict", StringComparison.OrdinalIgnoreCase))
                                 {
                                     latest[i].SyncState = "dirty_local";
                                 }
@@ -173,7 +201,10 @@ public static class Program
                         }, out snap))
                         {
                             VaultAndAuth.SyncToMultiGravity(snap);
-                            QuotaPoller.SyncToRainmeter(snap, incPath);
+                            if (CloudConfig.Load().IsActive())
+                                HubSyncClient.SyncCycle(incPath, false);
+                            else
+                                QuotaPoller.SyncToRainmeter(snap, incPath);
                         }
                     }
                 }
@@ -205,18 +236,10 @@ public static class Program
                         return true;
                     }, out snap))
                     {
+                        CloudConfig.RecordLocalRemoval(accId);
                         if (newActive != null) VaultAndAuth.ActivateInIde(newActive);
                         VaultAndAuth.SyncToMultiGravity(snap);
-                        if (snap.Count > 0)
-                        {
-                            QuotaPoller.SyncToRainmeter(snap, incPath);
-                        }
-                        else
-                        {
-                            VaultAndAuth.WriteTextAtomic(incPath, "[Variables]\r\nAccCount=0\r\n", new UnicodeEncoding(false, true));
-                            QuotaPoller.WriteSnapshotJson(snap);
-                            QuotaPoller.NotifySyncTimestampOnly();
-                        }
+                        QuotaPoller.SyncToRainmeter(snap, incPath);
                     }
                 }
             }
@@ -242,24 +265,33 @@ public static class Program
                 List<AccountRecord> beforePoll = VaultAndAuth.CloneList(snap);
                 QuotaPoller.PollAll(snap);
                 List<AccountRecord> merged;
-                VaultAndAuth.ApplyPollResults(snap, beforePoll, out merged);
-                QuotaPoller.SyncToRainmeter(merged, incPath);
+                if (!VaultAndAuth.ApplyPollResults(snap, beforePoll, out merged)) return;
+                if (CloudConfig.Load().IsActive())
+                    HubSyncClient.SyncCycle(incPath, false);
+                else
+                    QuotaPoller.SyncToRainmeter(merged, incPath);
             }
         }
-        else
+        else if (cmd == "sync" || args.Length == 0)
         {
             if (accounts.Count > 0)
             {
                 List<AccountRecord> beforePoll = VaultAndAuth.CloneList(accounts);
                 QuotaPoller.PollAll(accounts);
                 List<AccountRecord> merged;
-                VaultAndAuth.ApplyPollResults(accounts, beforePoll, out merged);
-                QuotaPoller.SyncToRainmeter(merged, incPath);
+                if (!VaultAndAuth.ApplyPollResults(accounts, beforePoll, out merged)) return;
+                if (CloudConfig.Load().IsActive())
+                    HubSyncClient.SyncCycle(incPath, false);
+                else
+                    QuotaPoller.SyncToRainmeter(merged, incPath);
+            }
+            else if (CloudConfig.Load().IsActive())
+            {
+                HubSyncClient.SyncCycle(incPath, false);
             }
             else
             {
-                QuotaPoller.WriteSnapshotJson(accounts);
-                QuotaPoller.NotifySyncTimestampOnly();
+                QuotaPoller.SyncToRainmeter(accounts, incPath);
             }
         }
     }
