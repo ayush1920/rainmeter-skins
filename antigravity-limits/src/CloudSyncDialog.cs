@@ -44,68 +44,74 @@ public class CloudSyncDialog : Form
         TopMost = true;
         BackColor = bgColor;
         ForeColor = fgColor;
-        Font = new Font("Segoe UI", 9.2f);
-        ClientSize = new Size(490, 410);
+        Font = new Font("Segoe UI", 9.0f);
+        AutoScaleMode = AutoScaleMode.None;
+        int pad = 20;
+        int innerW = 540;
+        int clientW = innerW + pad * 2;
+        ClientSize = new Size(clientW, 456);
 
-        int y = 14;
-        chkEnabled = new CheckBox { Text = "Enable Cloud Sync (off by default — zero HTTP calls when disabled)", Checked = config.Enabled, Location = new Point(18, y), AutoSize = true, ForeColor = fgColor };
+        int y = 16;
+        chkEnabled = new CheckBox { Text = "Enable Cloud Sync (off by default; zero HTTP calls when disabled)", Checked = config.Enabled, Location = new Point(pad, y), Size = new Size(innerW, 24), AutoSize = false, ForeColor = fgColor };
         Controls.Add(chkEnabled);
         y += 26;
 
-        chkPaused = new CheckBox { Text = "Pause background sync", Checked = config.Paused, Location = new Point(36, y), AutoSize = true, ForeColor = subColor };
+        chkPaused = new CheckBox { Text = "Pause background sync", Checked = config.Paused, Location = new Point(pad + 20, y), Size = new Size(innerW - 20, 22), AutoSize = false, ForeColor = subColor };
         Controls.Add(chkPaused);
         y += 30;
 
-        Controls.Add(new Label { Text = "Server URL (e.g. https://ag.example.com)", Location = new Point(18, y), AutoSize = true, ForeColor = subColor });
-        y += 20;
-        txtUrl = new TextBox { Text = originalUrl, Location = new Point(18, y), Size = new Size(452, 24), BackColor = panelBg, ForeColor = fgColor, BorderStyle = BorderStyle.FixedSingle };
+        Controls.Add(new Label { Text = "Server URL (e.g. https://ag.example.com)", Location = new Point(pad, y), Size = new Size(innerW, 18), AutoSize = false, ForeColor = subColor });
+        y += 22;
+        txtUrl = new TextBox { Text = originalUrl, Location = new Point(pad, y), Size = new Size(innerW, 26), BackColor = panelBg, ForeColor = fgColor, BorderStyle = BorderStyle.FixedSingle };
         Controls.Add(txtUrl);
-        y += 32;
+        y += 36;
 
-        Controls.Add(new Label { Text = "Device Sync Token (ag_sync_..., DPAPI encrypted per URL)", Location = new Point(18, y), AutoSize = true, ForeColor = subColor });
-        y += 20;
-        txtToken = new TextBox { Text = hadExistingToken ? existingToken : "", UseSystemPasswordChar = true, Location = new Point(18, y), Size = new Size(380, 24), BackColor = panelBg, ForeColor = fgColor, BorderStyle = BorderStyle.FixedSingle };
+        Controls.Add(new Label { Text = "Device Sync Token (ag_sync_..., DPAPI encrypted per URL)", Location = new Point(pad, y), Size = new Size(innerW, 18), AutoSize = false, ForeColor = subColor });
+        y += 22;
+        txtToken = new TextBox { Text = hadExistingToken ? existingToken : "", UseSystemPasswordChar = true, Location = new Point(pad, y), Size = new Size(innerW - 76, 26), BackColor = panelBg, ForeColor = fgColor, BorderStyle = BorderStyle.FixedSingle };
         Controls.Add(txtToken);
-        chkShowToken = new CheckBox { Text = "Show", Location = new Point(406, y + 2), AutoSize = true, ForeColor = subColor };
+        chkShowToken = new CheckBox { Text = "Show", Location = new Point(pad + innerW - 68, y + 1), Size = new Size(68, 22), AutoSize = false, ForeColor = subColor };
         chkShowToken.CheckedChanged += delegate { txtToken.UseSystemPasswordChar = !chkShowToken.Checked; };
         Controls.Add(chkShowToken);
-        y += 32;
+        y += 36;
 
-        Controls.Add(new Label { Text = "Device Label", Location = new Point(18, y), AutoSize = true, ForeColor = subColor });
-        y += 20;
-        txtLabel = new TextBox { Text = config.DeviceLabel, Location = new Point(18, y), Size = new Size(220, 24), BackColor = panelBg, ForeColor = fgColor, BorderStyle = BorderStyle.FixedSingle };
+        Controls.Add(new Label { Text = "Device Label", Location = new Point(pad, y), Size = new Size(innerW, 18), AutoSize = false, ForeColor = subColor });
+        y += 22;
+        txtLabel = new TextBox { Text = config.DeviceLabel, Location = new Point(pad, y), Size = new Size(250, 26), BackColor = panelBg, ForeColor = fgColor, BorderStyle = BorderStyle.FixedSingle };
         Controls.Add(txtLabel);
-        lblDevice = new Label { Text = string.IsNullOrEmpty(config.DeviceId) ? "device_id: (unpaired)" : ("device_id: " + config.DeviceId), Location = new Point(250, y + 4), AutoSize = true, ForeColor = subColor };
+        lblDevice = new Label { Text = string.IsNullOrEmpty(config.DeviceId) ? "device_id: (unpaired)" : ("device_id: " + config.DeviceId), Location = new Point(pad + 264, y + 4), Size = new Size(innerW - 264, 20), AutoSize = false, ForeColor = subColor };
         Controls.Add(lblDevice);
-        y += 34;
+        y += 40;
 
-        chkSortGemini = new CheckBox { Text = "Sort HUD accounts by Gemini Weekly -> 5h (bars show 5h -> Weekly)", Checked = config.SortByGemini, Location = new Point(18, y), AutoSize = true, ForeColor = fgColor };
+        chkSortGemini = new CheckBox { Text = "Sort HUD by Gemini Weekly -> 5h (bars show 5h -> Weekly)", Checked = config.SortByGemini, Location = new Point(pad, y), Size = new Size(innerW, 24), AutoSize = false, ForeColor = fgColor };
         Controls.Add(chkSortGemini);
-        y += 25;
+        y += 28;
 
-        chkAcceptNew = new CheckBox { Text = "Accept new accounts pulled from Hub (respects local unlinked_ids)", Checked = config.AcceptNewRemoteAccounts, Location = new Point(18, y), AutoSize = true, ForeColor = fgColor };
+        chkAcceptNew = new CheckBox { Text = "Accept new accounts pulled from Hub (respects unlinked_ids)", Checked = config.AcceptNewRemoteAccounts, Location = new Point(pad, y), Size = new Size(innerW, 24), AutoSize = false, ForeColor = fgColor };
         Controls.Add(chkAcceptNew);
-        y += 25;
+        y += 28;
 
-        chkAutoRemove = new CheckBox { Text = "Auto-remove vault entries deleted on Hub (never deletes AgVerse folders)", Checked = config.AutoRemoveRemoteDeleted, Location = new Point(18, y), AutoSize = true, ForeColor = subColor };
+        chkAutoRemove = new CheckBox { Text = "Auto-remove vault entries deleted on Hub (keeps AgVerse folders)", Checked = config.AutoRemoveRemoteDeleted, Location = new Point(pad, y), Size = new Size(innerW, 24), AutoSize = false, ForeColor = subColor };
         Controls.Add(chkAutoRemove);
-        y += 32;
+        y += 36;
 
-        lblStatus = new Label { Text = FormatInitialStatus(), Location = new Point(18, y), Size = new Size(452, 40), ForeColor = subColor };
+        lblStatus = new Label { Text = FormatInitialStatus(), Location = new Point(pad, y), Size = new Size(innerW, 44), AutoSize = false, ForeColor = subColor };
         Controls.Add(lblStatus);
-        y += 46;
+        y += 52;
 
-        btnTest = MakeBtn("Test Connection", new Point(18, y), new Size(135, 32), btnBg, fgColor, false);
+        btnTest = MakeBtn("Test Connection", new Point(pad, y), new Size(140, 34), btnBg, fgColor, false);
         btnTest.Click += delegate { DoTest(); };
         Controls.Add(btnTest);
 
-        btnSave = MakeBtn("Save & Sync", new Point(272, y), new Size(108, 32), accentGreen, Color.Black, true);
+        btnSave = MakeBtn("Save && Sync", new Point(pad + innerW - 206, y), new Size(116, 34), accentGreen, Color.Black, true);
         btnSave.Click += delegate { DoSave(true); };
         Controls.Add(btnSave);
 
-        btnCancel = MakeBtn("Cancel", new Point(386, y), new Size(84, 32), btnBg, fgColor, false);
+        btnCancel = MakeBtn("Cancel", new Point(pad + innerW - 82, y), new Size(82, 34), btnBg, fgColor, false);
         btnCancel.Click += delegate { DialogResult = DialogResult.Cancel; Close(); };
         Controls.Add(btnCancel);
+
+        ClientSize = new Size(clientW, y + 50);
     }
 
     private string FormatInitialStatus()

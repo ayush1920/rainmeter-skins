@@ -52,12 +52,14 @@ public class AccountManagerForm : Form
         MinimumSize = new Size(820, 360);
 
         Label title = new Label();
-        title.Text = "LINKED GOOGLE ACCOUNTS (Check to show on HUD · Right-click row for sync mode)";
+        title.Text = "LINKED ACCOUNTS (Check = HUD · Right-click = sync mode)";
         title.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
         title.ForeColor = subColor;
-        title.Location = new Point(16, 14);
-        title.AutoSize = true;
-        title.Anchor = AnchorStyles.Top | AnchorStyles.Left;
+        title.Location = new Point(16, 15);
+        title.Size = new Size(ClientSize.Width - 16 - 130 - 8 - 114 - 12 - 16, 22);
+        title.AutoSize = false;
+        title.AutoEllipsis = true;
+        title.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         Controls.Add(title);
 
         btnAdd = MakeBtn("+ Add Account", new Point(ClientSize.Width - 16 - 130, 10), new Size(130, 30), accentGreen, Color.White, true);
